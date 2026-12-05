@@ -129,6 +129,7 @@ pub struct Trie<A: Arity, S: ChildStore<A>> {
 /// hash-stamped, `Arc`-shared subtree.
 pub enum Edge<A: Arity, S: ChildStore<A>> {
     Mutable(Box<Trie<A, S>>),
+    #[expect(dead_code)]
     Frozen {
         hash: [u8; 32],
         node: Arc<Trie<A, S>>,
