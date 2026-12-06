@@ -16,18 +16,19 @@ miri_flags := '-Zmiri-strict-provenance -Zmiri-disable-isolation'
 default:
     @just --list
 
-# Format all code. Requires nightly: .rustfmt.toml enables nightly-only options.
+# Format all code with the pinned nightly (.rustfmt.toml enables nightly-only options).
 fmt:
-    cargo +nightly fmt --all
+    RUSTUP_TOOLCHAIN= cargo fmt --all
 
 # Check formatting without modifying files (for CI).
 fmt-check:
-    cargo +nightly fmt --all -- --check
+    RUSTUP_TOOLCHAIN= cargo fmt --all -- --check
 
 # Workspace lints promote pedantic/nursery to warnings and deny undocumented unsafe.
-# Lint with Clippy over every target and feature.
+# Runs the pinned nightly's Clippy so new lints arrive only with a deliberate bump.
+# Lint with Clippy (pinned nightly) over every target and feature.
 lint:
-    cargo clippy --workspace --all-targets --all-features -- -D warnings
+    RUSTUP_TOOLCHAIN= cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 # Trailing args go to cargo, e.g. `just test arity-arrays --test roundtrip`.
 # Run tests (default: whole workspace; pass a package to scope, e.g. `just test arity-bitmap`).
@@ -66,8 +67,8 @@ nostd:
 # sharded daily run uses 256 cases.
 # Check unsafe code under Miri — SLOW: hours at the default proptest case count.
 miri pkg='':
-    MIRIFLAGS="{{ miri_flags }}" PROPTEST_CASES={{ proptest_cases }} \
-        cargo +nightly miri nextest run {{ if pkg == '' { '--workspace' } else { '--package ' + pkg } }}
+    RUSTUP_TOOLCHAIN= MIRIFLAGS="{{ miri_flags }}" PROPTEST_CASES={{ proptest_cases }} \
+        cargo miri nextest run {{ if pkg == '' { '--workspace' } else { '--package ' + pkg } }}
 
 # Install the pinned developer tooling (cargo subtools + just) via mise.
 setup:
@@ -96,20 +97,23 @@ ci: fmt-check lint features ci-test doc
 
 # Run a fuzz target on the host (omit the CI-only gnu target pin). Default 60s.
 fuzz target time="60":
-    cargo +nightly fuzz run {{target}} -- -max_total_time={{time}} -rss_limit_mb=4096
+    RUSTUP_TOOLCHAIN= cargo fuzz run {{target}} -- -max_total_time={{time}} -rss_limit_mb=4096
 
 # Pins the gnu host triple so cargo-fuzz does not default to the musl triple of its
 # prebuilt binary (ASAN cannot link against static musl libc). For host-native local
 # fuzzing use `just fuzz` instead.
 # Run a fuzz target the way CI does, with the gnu host triple pinned. Default 60s.
 ci-fuzz target time='60':
-    cargo +nightly fuzz run {{target}} --target x86_64-unknown-linux-gnu -- -max_total_time={{time}} -rss_limit_mb=4096
+    RUSTUP_TOOLCHAIN= cargo fuzz run {{target}} --target x86_64-unknown-linux-gnu -- -max_total_time={{time}} -rss_limit_mb=4096
 
 # Builds the image on first use. Never forces emulation: amd64 under qemu aborts in
 # ASAN. Default 60s.
 # Run a fuzz target inside a host-native Linux container (faithful glibc + ASAN + libFuzzer).
 fuzz-linux target time="60":
-    docker build -q -f fuzz/Dockerfile -t arity-arrays-fuzz fuzz
+    docker build -f fuzz/Dockerfile \
+        --build-arg "RUSTUP_TOOLCHAIN=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)" \
+        -t arity-arrays-fuzz \
+        fuzz
     docker run --rm \
       -v {{justfile_directory()}}:/src \
       -v arity-arrays-fuzz-registry:/usr/local/cargo/registry \
@@ -122,7 +126,7 @@ bench *args:
     cargo criterion -p arity-arrays {{ args }}
     cargo criterion -p arity-tries {{ args }}
 
-# The separate build is a fail-fast compile check before the timed run (always
+# The separate build is a fail-fast compile check before the timed run (pinned
 # nightly, release profile). For the local charting workflow use `just bench`
 # (cargo-criterion). Extra args pass through to the criterion harness; CI sends
 # `--quick` on pull requests to assert the benches run without paying for

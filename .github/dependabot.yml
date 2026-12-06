@@ -16,8 +16,16 @@ updates:
     directory: /
     schedule:
       interval: weekly
-    # One grouped PR per week for the whole Cargo workspace, mirroring actions above.
     groups:
       cargo:
+        patterns:
+          - "*"
+
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      rust-toolchain:
         patterns:
           - "*"

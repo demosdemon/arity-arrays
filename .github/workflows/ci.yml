@@ -23,6 +23,7 @@ jobs:
     steps:
       - uses: $/.github/actions/setup-rust
         with:
+          toolchain: nightly
           components: clippy
       - run: just lint
 
