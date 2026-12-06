@@ -92,4 +92,4 @@ jobs:
           toolchain: nightly
           components: miri
           tools: cargo-nextest
-      - run: cargo +nightly miri nextest run ${{ matrix.args }}
+      - run: cargo miri nextest run ${{ matrix.args }}

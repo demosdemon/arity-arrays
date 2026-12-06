@@ -4,7 +4,11 @@
 # (sanitizer_allocator_primary32 CHECK). On Apple Silicon this runs arm64
 # Linux natively (faithful for this arch-agnostic crate); on x86_64 hosts it
 # runs CI's exact triple.
-FROM rustlang/rust:nightly-bookworm
+FROM rust:trixie
+
+ARG RUSTUP_TOOLCHAIN=nightly
+ENV RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN
+RUN rustup default $RUSTUP_TOOLCHAIN && rustup show -v
 
 # A C toolchain/linker; rustc bundles the libFuzzer + ASAN runtimes.
 RUN apt-get update \
