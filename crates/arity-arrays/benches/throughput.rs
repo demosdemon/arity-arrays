@@ -28,14 +28,16 @@ use support::BenchContainer;
 use support::BoxArr;
 use support::ChurnOp;
 use support::CollectBuild;
+use support::OCC_A;
+use support::OCC_B;
 use support::Payload;
 use support::RAND_SEQ_LEN;
+use support::Route;
+use support::build_route;
 use support::churn_ops;
+use support::prefix_bitmap;
 use support::rand_slots;
 
-// Cell A: Arity16 + 32-byte hash. Cell B: Arity256 + 8-byte pointer stand-in.
-const OCC_A: &[usize] = &[1, 4, 8, 16];
-const OCC_B: &[usize] = &[1, 16, 64, 128, 256];
 // get_miss / insert_new need an absent slot, so they exclude the full point.
 // The trailing non-power-of-two point (`12`, `192`) leaves spare capacity for
 // GappedArray (`pow2_cap_for` rounds it up: cap 16 / 256), so the timed insert
@@ -427,11 +429,49 @@ fn convert(c: &mut Criterion) {
     }
 }
 
+/// Four routes to the same `PackedArray` (slots `0..occ` present), swept by
+/// occupancy per cell under `throughput/construct/<route>/<cell>/<occ>`. The
+/// `from_bitmap_fn` route's bitmap is built outside the timed closure, because
+/// that route's caller already holds one; the `builder` route assembles its
+/// own bitmap through `push`, inside the timing.
+fn construct(c: &mut Criterion) {
+    let mut g = c.benchmark_group("throughput/construct");
+    for &occ in OCC_A {
+        let bm = prefix_bitmap::<Arity16>(occ);
+        for route in Route::ALL {
+            g.bench_with_input(
+                BenchmarkId::new(route.name(), format!("cell_a/{occ}")),
+                &occ,
+                |b, &occ| {
+                    b.iter_with_large_drop(|| {
+                        build_route::<[u8; 32], Arity16>(route, black_box(occ), black_box(bm))
+                    });
+                },
+            );
+        }
+    }
+    for &occ in OCC_B {
+        let bm = prefix_bitmap::<Arity256>(occ);
+        for route in Route::ALL {
+            g.bench_with_input(
+                BenchmarkId::new(route.name(), format!("cell_b/{occ}")),
+                &occ,
+                |b, &occ| {
+                    b.iter_with_large_drop(|| {
+                        build_route::<u64, Arity256>(route, black_box(occ), black_box(bm))
+                    });
+                },
+            );
+        }
+    }
+    g.finish();
+}
+
 criterion_group!(
     name = benches;
     config = configured_criterion();
     targets = single_cell_a, single_cell_b, rand_cell_a, rand_cell_b,
               workload_cell_a, workload_cell_b,
-              build_collect_cell_a, build_collect_cell_b, convert
+              build_collect_cell_a, build_collect_cell_b, convert, construct
 );
 criterion_main!(benches);

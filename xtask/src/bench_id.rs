@@ -85,6 +85,14 @@ pub enum BenchId {
         cell: Cell,
         occupancy: usize,
     },
+    /// `throughput/construct/<route>/<cell>/<occupancy>`: one way of
+    /// constructing a `PackedArray`. The route, not a container type, is the
+    /// subject, so this is a family of its own rather than a `Single` op.
+    Construct {
+        route: String,
+        cell: Cell,
+        occupancy: usize,
+    },
     /// `trie/<arity>/<op>/<store>/<shape>`
     Trie {
         arity: TrieArity,
@@ -115,6 +123,11 @@ fn parse_path(s: &str) -> anyhow::Result<BenchId> {
         }),
         ["throughput", "convert", op, cell, occupancy] => Ok(BenchId::Convert {
             op: (*op).to_owned(),
+            cell: cell.parse()?,
+            occupancy: occ(occupancy)?,
+        }),
+        ["throughput", "construct", route, cell, occupancy] => Ok(BenchId::Construct {
+            route: (*route).to_owned(),
             cell: cell.parse()?,
             occupancy: occ(occupancy)?,
         }),
@@ -160,6 +173,11 @@ impl fmt::Display for BenchId {
                 cell,
                 occupancy,
             } => write!(f, "throughput/convert/{op}/{cell}/{occupancy}"),
+            Self::Construct {
+                route,
+                cell,
+                occupancy,
+            } => write!(f, "throughput/construct/{route}/{cell}/{occupancy}"),
             Self::Trie {
                 arity,
                 op,
@@ -184,6 +202,8 @@ mod tests {
         "throughput/cell_b/churn/BTreeMap",
         "throughput/convert/pack/cell_a/8",
         "throughput/convert/unpack/cell_b/128",
+        "throughput/construct/builder/cell_a/4",
+        "throughput/construct/from_bitmap_fn/cell_b/256",
         "trie/arity16/clone/PackedStore/Bushy",
         "trie/arity256/drop/FixedStore/Realistic",
     ];
@@ -194,6 +214,18 @@ mod tests {
             let parsed: BenchId = s.parse().unwrap_or_else(|e| panic!("parse {s}: {e}"));
             assert_eq!(parsed.to_string(), s, "roundtrip mismatch for {s}");
         }
+    }
+
+    #[test]
+    fn parses_construct_family() {
+        let parsed: BenchId = "throughput/construct/builder/cell_a/4"
+            .parse()
+            .expect("construct id parses");
+        assert_eq!(parsed, BenchId::Construct {
+            route: "builder".to_owned(),
+            cell: Cell::A,
+            occupancy: 4,
+        });
     }
 
     #[test]

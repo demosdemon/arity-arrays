@@ -21,10 +21,15 @@ use support::BenchContainer;
 use support::BoxArr;
 use support::ChurnOp;
 use support::CollectBuild;
+use support::OCC_A;
+use support::OCC_B;
 use support::Payload;
+use support::Route;
+use support::build_route;
 use support::churn_len;
 use support::churn_ops;
 use support::masked_index;
+use support::prefix_bitmap;
 use support::rand_slots;
 
 #[test]
@@ -200,4 +205,48 @@ fn bench_container_names_are_unique_and_nonempty() {
         cell_a.len(),
         "NAMEs must be unique within a cell"
     );
+}
+
+fn routes_agree<T, A>(n: usize)
+where
+    T: Payload + PartialEq + core::fmt::Debug,
+    A: Arity,
+{
+    // Every route must build the same array, so the `construct` benches
+    // compare cost for one result. Check the `collect` array's contents
+    // directly, so a defect shared by every route cannot pass, then compare
+    // the other routes against it.
+    let expected = build_route::<T, A>(Route::Collect, n, prefix_bitmap::<A>(n));
+    assert_eq!(expected.count(), n, "collect route count at n = {n}");
+    for i in 0..n {
+        assert_eq!(
+            expected.get(masked_index::<A>(i)),
+            Some(&T::make(i)),
+            "collect route slot {i} at n = {n}"
+        );
+    }
+    for route in Route::ALL.into_iter().filter(|&r| r != Route::Collect) {
+        let built = build_route::<T, A>(route, n, prefix_bitmap::<A>(n));
+        assert_eq!(built.count(), n, "{} route count at n = {n}", route.name());
+        assert_eq!(built, expected, "{} route differs at n = {n}", route.name());
+    }
+}
+
+#[test]
+fn construct_routes_build_identical_arrays() {
+    for &n in OCC_A {
+        routes_agree::<[u8; 32], Arity16>(n);
+    }
+    for &n in OCC_B {
+        routes_agree::<u64, Arity256>(n);
+    }
+    // Pin the route labels: they form the criterion id segment recorded in
+    // captures and carried by xtask's `BenchId::Construct`.
+    assert_eq!(Route::ALL.map(Route::name), [
+        "collect",
+        "insert",
+        "builder",
+        "from_bitmap_fn"
+    ]);
+    assert_eq!(prefix_bitmap::<Arity256>(256).count_ones(), 256);
 }

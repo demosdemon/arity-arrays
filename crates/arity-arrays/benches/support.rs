@@ -1,7 +1,9 @@
-//! Shared bench support: payload trait and index helper, used by both the
-//! `throughput` benchmark and the `bench_internals` integration test (each
-//! `#[path]`-includes this file as a module). It depends only on the crate's
-//! public API, so the integration test can exercise it directly.
+//! Shared bench support: the payload and container abstractions, occupancy
+//! sweeps, construction routes, and workload generators the benches are built
+//! from. Used by both the `throughput` benchmark and the `bench_internals`
+//! integration test (each `#[path]`-includes this file as a module). It depends
+//! only on the crate's public API, so the integration test can exercise it
+//! directly.
 
 use core::marker::PhantomData;
 use std::collections::BTreeMap;
@@ -11,7 +13,13 @@ use arity_arrays::Arity;
 use arity_arrays::FixedArray;
 use arity_arrays::GappedArray;
 use arity_arrays::PackedArray;
+use arity_arrays::bitmap::Bitmap;
 use arity_arrays::index::Niche;
+
+/// Occupancy sweep for cell A (`Arity16` with a 32-byte hash payload).
+pub const OCC_A: &[usize] = &[1, 4, 8, 16];
+/// Occupancy sweep for cell B (`Arity256` with an 8-byte pointer stand-in).
+pub const OCC_B: &[usize] = &[1, 16, 64, 128, 256];
 
 /// Bench payload: a `Copy`, `Drop`-free element with a deterministic
 /// constructor and a whole-element `u64` projection used as a dead-code
@@ -256,6 +264,99 @@ impl<T: Payload> CollectBuild<T> for BTreeMap<usize, T> {
 impl<T: Payload> CollectBuild<T> for HashMap<usize, T> {
     fn build_collect(n: usize) -> Self {
         (0..n).map(|i| (i, T::make(i))).collect()
+    }
+}
+
+/// A way to construct a [`PackedArray`] from a known set of `(index, value)`
+/// pairs, swept by the `construct` bench as the subject of the
+/// `throughput/construct/<route>/<cell>/<occupancy>` id. Every route builds the
+/// same array for the same `n` (see [`build_route`]), so the bench compares
+/// construction cost alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    /// `FromIterator`/`collect`: stages the pairs in a full-width
+    /// `FixedArray<Option<T>, A>`, then packs it.
+    Collect,
+    /// Repeated [`PackedArray::insert`] into an empty array, reallocating for
+    /// every new element.
+    Insert,
+    /// [`PackedArray::builder`] with the count known up front, then one
+    /// `push` per pair in ascending index order and `finish`.
+    Builder,
+    /// [`PackedArray::from_bitmap_fn`] over a present-slot bitmap the caller
+    /// already holds.
+    FromBitmapFn,
+}
+
+impl Route {
+    /// Every route, in the order the `construct` bench registers them.
+    pub const ALL: [Self; 4] = [
+        Self::Collect,
+        Self::Insert,
+        Self::Builder,
+        Self::FromBitmapFn,
+    ];
+
+    /// Stable label for this route, used as the criterion `BenchmarkId`
+    /// subject and parsed back by the chart xtask.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Collect => "collect",
+            Self::Insert => "insert",
+            Self::Builder => "builder",
+            Self::FromBitmapFn => "from_bitmap_fn",
+        }
+    }
+}
+
+/// The bitmap with bits `0..n` set: the present set every [`build_route`]
+/// route produces for the same `n`.
+pub fn prefix_bitmap<A: Arity>(n: usize) -> A::Bitmap {
+    (0..n).fold(A::Bitmap::ZERO, |bitmap, i| {
+        bitmap.with_bit(masked_index::<A>(i))
+    })
+}
+
+/// Build slots `0..n` present, each holding `T::make(slot)`, via `route`, with
+/// indices from [`masked_index`].
+///
+/// Only [`Route::FromBitmapFn`] reads `bitmap`, which must be the
+/// [`prefix_bitmap`] of `n`. The bench computes it outside the timed region,
+/// because a caller of that route already holds the bitmap, while the
+/// [`Route::Builder`] route pays for assembling its bitmap through `push`.
+///
+/// # Panics
+///
+/// [`Route::Builder`] panics if `n > A::LEN`. The other routes do not: for
+/// `n > A::LEN`, [`Route::Collect`] and [`Route::Insert`] wrap the indices
+/// through [`masked_index`] and so no longer build slots `0..n`, and
+/// [`Route::FromBitmapFn`] builds from `bitmap` whatever `n` is.
+pub fn build_route<T: Payload, A: Arity>(
+    route: Route,
+    n: usize,
+    bitmap: A::Bitmap,
+) -> PackedArray<T, A> {
+    match route {
+        Route::Collect => (0..n).map(|i| (masked_index::<A>(i), T::make(i))).collect(),
+        Route::Insert => {
+            let mut array = PackedArray::new();
+            for i in 0..n {
+                array.insert(masked_index::<A>(i), T::make(i));
+            }
+            array
+        }
+        Route::Builder => {
+            let mut builder = PackedArray::builder(n).expect("n <= A::LEN");
+            for i in 0..n {
+                builder
+                    .push(masked_index::<A>(i), T::make(i))
+                    .expect("ascending indices within count");
+            }
+            builder.finish().expect("pushed exactly n values")
+        }
+        Route::FromBitmapFn => {
+            PackedArray::from_bitmap_fn(bitmap, |i: A::Index| T::make(i.as_usize()))
+        }
     }
 }
 
