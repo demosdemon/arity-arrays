@@ -23,9 +23,8 @@ fn overlaps(a: Interval, b: Interval) -> bool {
     a.lo <= b.hi && b.lo <= a.hi
 }
 
-/// cell -> op -> subject -> Interval, keeping the largest occupancy seen for
-/// each (cell, op, subject). Single-op family only (workload/convert added in a
-/// later task).
+/// cell -> op -> subject -> Interval for the single-op family, keeping the
+/// largest occupancy seen for each (cell, op, subject).
 type Grouped = BTreeMap<Cell, BTreeMap<String, BTreeMap<String, (usize, Interval)>>>;
 
 fn group_single(ms: &[Measurement]) -> Grouped {
@@ -59,13 +58,6 @@ fn group_single(ms: &[Measurement]) -> Grouped {
         }
     }
     out
-}
-
-const fn cell_heading(cell: Cell) -> &'static str {
-    match cell {
-        Cell::A => "Cell A (Arity16)",
-        Cell::B => "Cell B (Arity256)",
-    }
 }
 
 /// Per-cell workload grouping: cell -> op -> subject -> Interval (no
@@ -124,6 +116,68 @@ fn group_convert(ms: &[Measurement]) -> BTreeMap<String, BTreeMap<String, (usize
         }
     }
     out
+}
+
+/// cell -> `(occupancy, route)` -> Interval for the construct family, keeping
+/// every occupancy for the reason given on
+/// `charts::group_construct`. The key order sorts each cell's rows numerically
+/// by occupancy, then by route.
+fn group_construct(ms: &[Measurement]) -> BTreeMap<Cell, BTreeMap<(usize, String), Interval>> {
+    let mut out: BTreeMap<Cell, BTreeMap<(usize, String), Interval>> = BTreeMap::new();
+    for m in ms {
+        if let BenchId::Construct {
+            route,
+            cell,
+            occupancy,
+        } = &m.id
+        {
+            out.entry(*cell)
+                .or_default()
+                .insert((*occupancy, route.clone()), Interval {
+                    point: m.nanos,
+                    lo: m.lo_nanos,
+                    hi: m.hi_nanos,
+                });
+        }
+    }
+    out
+}
+
+/// Render one cell's construct delta table, with one row per
+/// `(occupancy, route)` on either side, through `delta_row`.
+///
+/// Returns `(delta_count, noisy_count, markdown)`.
+fn construct_table(
+    heading: &str,
+    want: Cell,
+    base: &BTreeMap<Cell, BTreeMap<(usize, String), Interval>>,
+    head: &BTreeMap<Cell, BTreeMap<(usize, String), Interval>>,
+) -> (u32, u32, String) {
+    let mut s =
+        format!("**{heading} construction (base vs head, median ns, every occupancy)**\n\n");
+    s.push_str("| occ | route | base | head | Δ% | |\n");
+    s.push_str("| ---: | :--- | ---: | ---: | ---: | :-- |\n");
+    let empty = BTreeMap::new();
+    let b_rows = base.get(&want).unwrap_or(&empty);
+    let h_rows = head.get(&want).unwrap_or(&empty);
+    let mut keys: BTreeSet<(usize, String)> = BTreeSet::new();
+    keys.extend(b_rows.keys().cloned());
+    keys.extend(h_rows.keys().cloned());
+    let mut total = 0u32;
+    let mut noisy = 0u32;
+    for key in keys {
+        let (occupancy, route) = &key;
+        let (is_delta, is_noisy) = delta_row(
+            &mut s,
+            &occupancy.to_string(),
+            &format!("`{route}`"),
+            b_rows.get(&key).copied(),
+            h_rows.get(&key).copied(),
+        );
+        total += u32::from(is_delta);
+        noisy += u32::from(is_noisy);
+    }
+    (total, noisy, s)
 }
 
 /// `(arity, op)` -> (store, shape) -> Interval for the trie family (no
@@ -288,10 +342,17 @@ fn workload_table(
     (total, noisy, s)
 }
 
-/// Build the A/B delta table: per cell a single-op table then a workload table,
-/// then one convert table — each with base/head medians, a trailing `~` marker
-/// when the base/head confidence intervals overlap (within noise), and one
-/// non-failing summary counting deltas that exceed noise across every family.
+/// Build the A/B delta tables, in this order:
+///
+/// 1. per cell, a single-op table then a workload table;
+/// 2. one convert table;
+/// 3. per cell, a construct table;
+/// 4. the trie tables.
+///
+/// Each row shows the base and head medians, the Δ%, and a trailing `~` marker
+/// when the base/head confidence intervals overlap (within noise). One
+/// non-failing summary line closes the output, counting the deltas that exceed
+/// noise across every family.
 #[must_use]
 pub fn render_compare(before: &[Measurement], after: &[Measurement]) -> String {
     let mut s = String::new();
@@ -305,7 +366,7 @@ pub fn render_compare(before: &[Measurement], after: &[Measurement]) -> String {
     cells.extend(base.keys().copied());
     cells.extend(head.keys().copied());
     for cell in cells {
-        let (t, n, body) = cell_table(cell_heading(cell), cell, &base, &head);
+        let (t, n, body) = cell_table(cell.heading(), cell, &base, &head);
         s.push_str(&body);
         s.push('\n');
         total += t;
@@ -319,7 +380,7 @@ pub fn render_compare(before: &[Measurement], after: &[Measurement]) -> String {
     w_cells.extend(base_w.keys().copied());
     w_cells.extend(head_w.keys().copied());
     for cell in w_cells {
-        let (t, n, body) = workload_table(cell_heading(cell), cell, &base_w, &head_w);
+        let (t, n, body) = workload_table(cell.heading(), cell, &base_w, &head_w);
         s.push_str(&body);
         s.push('\n');
         total += t;
@@ -353,6 +414,20 @@ pub fn render_compare(before: &[Measurement], after: &[Measurement]) -> String {
             noisy += u32::from(is_noisy);
         }
         s.push('\n');
+    }
+
+    // Construct tables (per cell, every occupancy).
+    let base_k = group_construct(before);
+    let head_k = group_construct(after);
+    let mut k_cells: BTreeSet<Cell> = BTreeSet::new();
+    k_cells.extend(base_k.keys().copied());
+    k_cells.extend(head_k.keys().copied());
+    for cell in k_cells {
+        let (t, n, body) = construct_table(cell.heading(), cell, &base_k, &head_k);
+        s.push_str(&body);
+        s.push('\n');
+        total += t;
+        noisy += n;
     }
 
     // Trie tables (per arity x op).
@@ -544,6 +619,32 @@ mod tests {
         assert!(table.contains("`pack`"), "pack row present");
         assert!(table.contains("+50.0%"), "build delta");
         assert!(table.contains("+100.0%"), "convert delta");
+    }
+
+    #[test]
+    fn compare_renders_construct_rows() {
+        let id = BenchId::Construct {
+            route: "builder".to_owned(),
+            cell: Cell::A,
+            occupancy: 16,
+        };
+        let before = vec![Measurement::point(id.clone(), 10.0)];
+        let after = vec![Measurement::point(id, 15.0)];
+        let table = render_compare(&before, &after);
+        assert!(
+            table.contains(
+                "**Cell A (Arity16) construction (base vs head, median ns, every occupancy)**"
+            ),
+            "per-cell construct section present"
+        );
+        assert!(
+            table.contains("| 16 | `builder` | 10.00 | 15.00 | +50.0% |  |"),
+            "construct row carries occupancy, route, and delta"
+        );
+        assert!(
+            table.contains("1/1 deltas exceed"),
+            "construct delta counted in the family-spanning summary"
+        );
     }
 
     #[test]

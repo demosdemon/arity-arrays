@@ -104,6 +104,39 @@ fn group_convert(measurements: &[Measurement]) -> Grouped {
     out
 }
 
+/// Reduce construct measurements to cell -> occupancy label -> route -> nanos.
+///
+/// Every occupancy is kept, rather than only the largest as the single-op and
+/// convert families keep. `collect` stages its elements through a full-width
+/// temporary, whose cost does not shrink with occupancy, so that fixed cost
+/// dominates at low occupancy; the other routes stage no temporary. Collapsing
+/// to the largest occupancy would hide exactly the points where that fixed
+/// cost weighs most. The construct table and compare renderers keep every
+/// occupancy for the same reason.
+///
+/// The occupancy label is right-aligned to three characters, so the `Grouped`
+/// map's lexicographic key order is numeric order (a space sorts before a
+/// digit) and the chart's x-axis runs in ascending occupancy. That holds while
+/// every occupancy is below 1000; the largest arity is 256.
+fn group_construct(measurements: &[Measurement]) -> BTreeMap<Cell, Grouped> {
+    let mut out: BTreeMap<Cell, Grouped> = BTreeMap::new();
+    for m in measurements {
+        if let BenchId::Construct {
+            route,
+            cell,
+            occupancy,
+        } = &m.id
+        {
+            out.entry(*cell)
+                .or_default()
+                .entry(format!("{occupancy:>3}"))
+                .or_default()
+                .insert(route.clone(), m.nanos);
+        }
+    }
+    out
+}
+
 /// Reduce trie measurements to `(arity, op)` -> shape -> store -> nanos, one
 /// `Grouped` per `(arity, op)` for a grouped-bar SVG whose x-axis is shape and
 /// whose bars are stores.
@@ -166,8 +199,8 @@ pub fn join_single_ops(before: &[Measurement], after: &[Measurement]) -> BTreeMa
 }
 
 /// Write the absolute-ns grouped-bar SVGs: one per cell for single-op and for
-/// workload, one `convert.svg`, and one `trie-<arity>-<op>.svg` per (arity,
-/// op).
+/// workload, one `convert.svg`, one `construct-<cell>.svg` per cell, and one
+/// `trie-<arity>-<op>.svg` per (arity, op).
 ///
 /// # Errors
 /// Returns an error if the output directory cannot be created or an SVG cannot
@@ -203,6 +236,16 @@ pub fn write_charts(measurements: &[Measurement], out_dir: &Path) -> anyhow::Res
             "convert pack/unpack (ns, lower is better)",
             "ns",
             &convert,
+        )?;
+        written.push(path);
+    }
+    for (cell, occupancies) in &group_construct(measurements) {
+        let path = out_dir.join(format!("construct-{}.svg", cell_slug(*cell)));
+        render_grouped(
+            &path,
+            &format!("{} construct (ns, lower is better)", cell_slug(*cell)),
+            "ns",
+            occupancies,
         )?;
         written.push(path);
     }
@@ -513,6 +556,80 @@ mod tests {
         assert!(names.iter().any(|n| n == "convert.svg"), "convert svg");
         let workload = std::fs::read_to_string(dir.join("cell_a-workload.svg")).unwrap();
         assert!(workload.contains("GappedArray"), "workload subject present");
+    }
+
+    fn construct(route: &str, cell: Cell, occupancy: usize, nanos: f64) -> Measurement {
+        Measurement::point(
+            BenchId::Construct {
+                route: route.to_owned(),
+                cell,
+                occupancy,
+            },
+            nanos,
+        )
+    }
+
+    #[test]
+    fn writes_construct_charts() {
+        let mut ms = vec![
+            construct("collect", Cell::A, 1, 10.0),
+            construct("builder", Cell::A, 1, 5.0),
+        ];
+        // Out of order, so the x-axis order below comes from the label padding.
+        for occ in [256, 16, 128, 1] {
+            ms.push(construct("collect", Cell::B, occ, 300.0));
+            ms.push(construct("builder", Cell::B, occ, 200.0));
+        }
+        let dir = std::env::temp_dir().join("xtask-charts-construct-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let written = write_charts(&ms, &dir).expect("charts");
+        let names: Vec<String> = written
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().any(|n| n == "construct-cell_a.svg"),
+            "cell A construct svg"
+        );
+        assert!(
+            names.iter().any(|n| n == "construct-cell_b.svg"),
+            "cell B construct svg"
+        );
+        let svg = std::fs::read_to_string(dir.join("construct-cell_b.svg")).unwrap();
+        assert!(svg.contains("<svg"), "output is an SVG document");
+        assert!(svg.contains("builder"), "route label present");
+        // The x-axis labels are the only centered `<text>` nodes holding a
+        // number, emitted left to right. Trim the label padding, as an SVG
+        // renderer's default whitespace handling does, and expect ascending
+        // occupancy.
+        let x_labels: Vec<usize> = svg
+            .split("<text ")
+            .skip(1)
+            .filter_map(|node| {
+                let (attrs, rest) = node.split_once('>')?;
+                let (content, _) = rest.split_once("</text>")?;
+                attrs
+                    .contains(r#"text-anchor="middle""#)
+                    .then(|| content.trim().parse().ok())?
+            })
+            .collect();
+        assert_eq!(x_labels, [1, 16, 128, 256], "x-axis in ascending occupancy");
+    }
+
+    #[test]
+    fn construct_groups_sort_numerically() {
+        // Inserted out of order: the label padding, not insertion order, has
+        // to put the occupancies in numeric order.
+        let ms: Vec<Measurement> = [256, 16, 128, 1]
+            .into_iter()
+            .map(|occ| construct("collect", Cell::B, occ, 1.0))
+            .collect();
+        let grouped = group_construct(&ms);
+        let occupancies: Vec<usize> = grouped[&Cell::B]
+            .keys()
+            .map(|label| label.trim().parse().unwrap())
+            .collect();
+        assert_eq!(occupancies, [1, 16, 128, 256]);
     }
 
     #[test]

@@ -16,6 +16,17 @@ pub enum Cell {
     B,
 }
 
+impl Cell {
+    /// The human-readable cell name that heads every per-cell table, in both
+    /// the A/B comparison and the README tables.
+    pub const fn heading(self) -> &'static str {
+        match self {
+            Self::A => "Cell A (Arity16)",
+            Self::B => "Cell B (Arity256)",
+        }
+    }
+}
+
 impl fmt::Display for Cell {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {

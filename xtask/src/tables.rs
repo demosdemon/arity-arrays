@@ -39,22 +39,25 @@ pub fn render_marked(existing: &str, generated: &str) -> anyhow::Result<String> 
 
 /// Build the generated comparison block written into both READMEs: per cell, a
 /// single-op table (with an occupancy column) and a workload table, then one
-/// convert table. The same block is written into both READMEs.
+/// convert table, then a construct table per cell and the trie tables when the
+/// capture has those families. The same block is written into both READMEs.
 #[must_use]
 pub fn comparison_table(measurements: &[Measurement]) -> String {
     use crate::bench_id::Cell;
     let mut s = String::new();
     for cell in [Cell::A, Cell::B] {
-        let heading = match cell {
-            Cell::A => "Cell A (Arity16)",
-            Cell::B => "Cell B (Arity256)",
-        };
+        let heading = cell.heading();
         s.push_str(&single_op_table(heading, cell, measurements));
         s.push('\n');
         s.push_str(&workload_table(heading, cell, measurements));
         s.push('\n');
     }
     s.push_str(&convert_table(measurements));
+    let construct = construct_table(measurements);
+    if !construct.is_empty() {
+        s.push('\n');
+        s.push_str(&construct);
+    }
     let trie = trie_tables(measurements);
     if !trie.is_empty() {
         s.push('\n');
@@ -230,6 +233,87 @@ fn convert_table(measurements: &[Measurement]) -> String {
         s.push('\n');
     }
     s
+}
+
+/// The construct tables: one per cell that has construct measurements, headed
+/// with the same cell name as the single-op and workload tables. Each has a row
+/// per occupancy in ascending order, a column per construction route, and a
+/// final column comparing the routes named `builder` and `collect`:
+/// `(builder - collect) / collect` as a signed percentage, so a positive value
+/// means `builder` is slower. Every occupancy is listed, for the reason given
+/// on `charts::group_construct`.
+///
+/// A route's column renders `–` at an occupancy where that route has no point.
+/// The comparison column renders `–` when the `builder` or `collect` point
+/// at that occupancy is missing, or when the `collect` median is zero.
+///
+/// Returns the empty string when there are no construct measurements, so
+/// captures that predate the family regenerate the README block unchanged.
+fn construct_table(measurements: &[Measurement]) -> String {
+    use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
+    use std::fmt::Write;
+
+    use crate::bench_id::BenchId;
+    use crate::bench_id::Cell;
+
+    // cell -> (occupancy, route) -> nanos; the key order sorts each cell's
+    // points numerically by occupancy.
+    let mut by_cell: BTreeMap<Cell, BTreeMap<(usize, String), f64>> = BTreeMap::new();
+    for m in measurements {
+        if let BenchId::Construct {
+            route,
+            cell,
+            occupancy,
+        } = &m.id
+        {
+            by_cell
+                .entry(*cell)
+                .or_default()
+                .insert((*occupancy, route.clone()), m.nanos);
+        }
+    }
+
+    let mut tables = Vec::with_capacity(by_cell.len());
+    for (cell, points) in &by_cell {
+        let routes: BTreeSet<&str> = points.keys().map(|(_, route)| route.as_str()).collect();
+        let occupancies: BTreeSet<usize> = points.keys().map(|(occ, _)| *occ).collect();
+
+        let mut s = format!(
+            "**{} construction (median ns, every occupancy)**\n\n",
+            cell.heading()
+        );
+        s.push_str("| occ |");
+        for route in &routes {
+            let _ = write!(s, " `{route}` |");
+        }
+        s.push_str(" `builder` vs `collect` (Δ%, + = slower) |\n| ---: |");
+        for _ in &routes {
+            s.push_str(" ---: |");
+        }
+        s.push_str(" ---: |\n");
+        for occ in &occupancies {
+            let _ = write!(s, "| {occ} |");
+            let nanos = |route: &str| points.get(&(*occ, route.to_owned())).copied();
+            for route in &routes {
+                match nanos(route) {
+                    Some(nanos) => {
+                        let _ = write!(s, " {nanos:.2} |");
+                    }
+                    None => s.push_str(" – |"),
+                }
+            }
+            match (nanos("builder"), nanos("collect")) {
+                (Some(builder), Some(collect)) if collect != 0.0 => {
+                    let pct = (builder - collect) / collect * 100.0;
+                    let _ = writeln!(s, " {pct:+.1}% |");
+                }
+                _ => s.push_str(" – |\n"),
+            }
+        }
+        tables.push(s);
+    }
+    tables.join("\n")
 }
 
 /// Trie tables: one per `(arity, op)` — rows are child stores, columns are trie
@@ -411,6 +495,99 @@ mod tests {
         // Convert table (op x cell).
         assert!(table.contains("Conversion (median ns"), "convert heading");
         assert!(table.contains("`pack`"), "pack row present");
+    }
+
+    fn construct(
+        cell: crate::bench_id::Cell,
+        route: &str,
+        occupancy: usize,
+        nanos: f64,
+    ) -> Measurement {
+        use crate::bench_id::BenchId;
+        Measurement::point(
+            BenchId::Construct {
+                route: route.to_owned(),
+                cell,
+                occupancy,
+            },
+            nanos,
+        )
+    }
+
+    #[test]
+    fn construct_table_lists_every_occupancy() {
+        use crate::bench_id::Cell;
+        let ms = vec![
+            construct(Cell::A, "collect", 1, 10.0),
+            construct(Cell::A, "builder", 1, 5.0),
+            construct(Cell::A, "collect", 16, 20.0),
+            construct(Cell::A, "builder", 16, 30.0),
+            // Occupancy 4 has no `builder` point, so its comparison is `–`.
+            construct(Cell::A, "collect", 4, 12.0),
+            construct(Cell::B, "collect", 256, 40.0),
+        ];
+        let table = construct_table(&ms);
+        let expected_a = "\
+**Cell A (Arity16) construction (median ns, every occupancy)**
+
+| occ | `builder` | `collect` | `builder` vs `collect` (Δ%, + = slower) |
+| ---: | ---: | ---: | ---: |
+| 1 | 5.00 | 10.00 | -50.0% |
+| 4 | – | 12.00 | – |
+| 16 | 30.00 | 20.00 | +50.0% |
+";
+        let expected_b = "\
+**Cell B (Arity256) construction (median ns, every occupancy)**
+
+| occ | `collect` | `builder` vs `collect` (Δ%, + = slower) |
+| ---: | ---: | ---: |
+| 256 | 40.00 | – |
+";
+        assert_eq!(
+            table,
+            format!("{expected_a}\n{expected_b}"),
+            "one table per cell, one row per occupancy in numeric order, a column per route"
+        );
+    }
+
+    #[test]
+    fn construct_table_empty_without_measurements() {
+        assert_eq!(construct_table(&[]), "");
+    }
+
+    // Captures taken before the construct family existed must regenerate the
+    // README block unchanged: no construct heading, nothing after the convert
+    // table.
+    #[test]
+    fn comparison_table_omits_construct_without_measurements() {
+        use crate::bench_id::BenchId;
+        use crate::bench_id::Cell;
+        let ms = vec![Measurement::point(
+            BenchId::Convert {
+                op: "pack".to_owned(),
+                cell: Cell::A,
+                occupancy: 16,
+            },
+            9.0,
+        )];
+        let table = comparison_table(&ms);
+        assert!(!table.contains("construction"), "no construct heading");
+        assert!(
+            table.ends_with(&convert_table(&ms)),
+            "the convert table still ends the block"
+        );
+    }
+
+    #[test]
+    fn comparison_table_includes_construct_family() {
+        use crate::bench_id::Cell;
+        let ms = vec![construct(Cell::A, "collect", 1, 10.0)];
+        let table = comparison_table(&ms);
+        assert!(
+            table
+                .contains("\n\n**Cell A (Arity16) construction (median ns, every occupancy)**\n\n"),
+            "construct table separated from the convert table"
+        );
     }
 
     #[test]
