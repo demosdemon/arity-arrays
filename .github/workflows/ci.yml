@@ -119,6 +119,8 @@ jobs:
           - gapped-256
           - compact-decode
           - bitmap-roundtrip
+          - builder-16
+          - builder-256
           - tries-ops-16
           - tries-ops-256
           - tries-shape-16

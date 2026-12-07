@@ -4,6 +4,7 @@
 use alloc::alloc::alloc;
 use alloc::alloc::dealloc;
 use alloc::alloc::handle_alloc_error;
+use core::convert::Infallible;
 use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::ops::Index;
@@ -350,6 +351,117 @@ impl<T, A: Arity> PackedArray<T, A> {
             count,
             _owns: PhantomData,
         })
+    }
+
+    /// Creates an array with an element at each set bit of `bitmap`, the
+    /// element at index `i` being `f(i)`.
+    ///
+    /// Calls `f` exactly once per set bit, in ascending index order, and
+    /// never for an empty bitmap. This serves a caller that holds the set of
+    /// present indices before the values, such as a decoder of a compact form
+    /// that writes the present-slot bitmap ahead of the values, or a walk of a
+    /// proof's child mask. It is built over [`builder`](Self::builder) with
+    /// `count = bitmap.count_ones()`, so it allocates one exact-size block (or
+    /// nothing for an empty bitmap) and writes each value straight into it.
+    /// For a fallible `f`, use [`try_from_bitmap_fn`](Self::try_from_bitmap_fn).
+    ///
+    /// # Panics
+    ///
+    /// If `f` panics, the panic propagates, and the values `f` already produced
+    /// are dropped and the block is freed during unwinding. Panics on capacity
+    /// overflow, as [`builder`](Self::builder) does. Otherwise does not panic
+    /// on its own: the [`Bitmap`] contract guarantees `count_ones() <= A::LEN`
+    /// and that `bits()` yields each of the `count_ones()` set bits once,
+    /// ascending, so the internal `expect`s cannot fire.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use arity_arrays::Arity16;
+    /// use arity_arrays::PackedArray;
+    /// use arity_arrays::index::U4;
+    ///
+    /// // Bits 2 and 9 are set.
+    /// let p = PackedArray::<u32, Arity16>::from_bitmap_fn(0b10_0000_0100, |i| {
+    ///     u32::from(i.as_u8()) * 10
+    /// });
+    /// assert_eq!(p.count(), 2);
+    /// assert_eq!(p.get(U4::new_masked(2)), Some(&20));
+    /// assert_eq!(p.get(U4::new_masked(9)), Some(&90));
+    /// ```
+    #[must_use]
+    pub fn from_bitmap_fn(bitmap: A::Bitmap, mut f: impl FnMut(A::Index) -> T) -> Self {
+        let Ok(array) = Self::try_from_bitmap_fn(bitmap, |i| Ok::<T, Infallible>(f(i)));
+        array
+    }
+
+    /// Creates an array with an element at each set bit of `bitmap`, taking
+    /// the element at index `i` from the `Ok` value of `f(i)`.
+    ///
+    /// The fallible form of [`from_bitmap_fn`](Self::from_bitmap_fn): `f` is
+    /// called once per set bit, in ascending index order, until it first
+    /// returns `Err`, and is never called for an empty bitmap.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first `Err` that `f` returns, without calling `f` again.
+    /// The values it already produced are dropped and the block is freed.
+    ///
+    /// # Panics
+    ///
+    /// If `f` panics, the panic propagates, and the values `f` already produced
+    /// are dropped and the block is freed during unwinding. Panics on capacity
+    /// overflow, as [`builder`](Self::builder) does. Otherwise does not panic
+    /// on its own: the [`Bitmap`] contract guarantees `count_ones() <= A::LEN`
+    /// and that `bits()` yields each of the `count_ones()` set bits once,
+    /// ascending, so the internal `expect`s cannot fire.
+    ///
+    /// # Examples
+    ///
+    /// A decoder of a compact form that stores the present-slot bitmap first,
+    /// then one value per set bit in ascending index order, treating too few
+    /// or too many values as corruption:
+    ///
+    /// ```
+    /// use arity_arrays::Arity16;
+    /// use arity_arrays::PackedArray;
+    /// use arity_arrays::index::U4;
+    ///
+    /// fn decode(bitmap: u16, values: &[u32]) -> Result<PackedArray<u32, Arity16>, &'static str> {
+    ///     let mut values = values.iter().copied();
+    ///     let array =
+    ///         PackedArray::try_from_bitmap_fn(bitmap, |_| values.next().ok_or("too few values"))?;
+    ///     if values.next().is_some() {
+    ///         return Err("too many values");
+    ///     }
+    ///     Ok(array)
+    /// }
+    ///
+    /// // Bits 2 and 9 are set.
+    /// let p = decode(0b10_0000_0100, &[20, 90]).expect("one value per set bit");
+    /// assert_eq!(p.get(U4::new_masked(9)), Some(&90));
+    ///
+    /// assert_eq!(decode(0b10_0000_0100, &[20]), Err("too few values"));
+    /// assert_eq!(decode(0b10_0000_0100, &[20, 90, 0]), Err("too many values"));
+    /// ```
+    pub fn try_from_bitmap_fn<E>(
+        bitmap: A::Bitmap,
+        mut f: impl FnMut(A::Index) -> Result<T, E>,
+    ) -> Result<Self, E> {
+        let mut builder = Self::builder(bitmap.count_ones() as usize)
+            .expect("`Bitmap` contract: `count_ones()` is at most the bitmap width, `A::LEN`");
+        // On an early return (`?`) or a panic in `f`, `builder` drops, which
+        // drops the values pushed so far and frees the block.
+        for index in bitmap.bits() {
+            let value = f(index)?;
+            builder.push(index, value).expect(
+                "`Bitmap` contract: `bits()` yields at most `count_ones()` indices, strictly \
+                 ascending",
+            );
+        }
+        Ok(builder
+            .finish()
+            .expect("`Bitmap` contract: `bits()` yields exactly `count_ones()` indices"))
     }
 
     /// Returns the bitmap of present slots (`A::Bitmap::ZERO` when empty).
@@ -2919,5 +3031,106 @@ mod tests {
             std::format!("{short}").contains("expected 2, pushed 0"),
             "{short}"
         );
+    }
+
+    /// Builds an `Arity16` bitmap with exactly the bits in `set`.
+    fn bitmap16(set: &[u8]) -> <Arity16 as Arity>::Bitmap {
+        set.iter().fold(<Arity16 as Arity>::Bitmap::ZERO, |bm, &i| {
+            bm.with_bit(U4::new_masked(i))
+        })
+    }
+
+    #[test]
+    fn from_bitmap_fn_calls_once_per_set_bit_ascending() {
+        let mut seen = alloc::vec::Vec::new();
+        let p = PackedArray::<u32, Arity16>::from_bitmap_fn(bitmap16(&[2, 7, 11]), |i| {
+            seen.push(i.as_u8());
+            u32::from(i.as_u8()) * 10
+        });
+        assert_eq!(seen, alloc::vec![2, 7, 11]);
+        let got: alloc::vec::Vec<(u8, u32)> =
+            p.iter_present().map(|(i, &v)| (i.as_u8(), v)).collect();
+        assert_eq!(got, alloc::vec![(2, 20), (7, 70), (11, 110)]);
+    }
+
+    #[test]
+    fn from_bitmap_fn_zero_bitmap() {
+        let p = PackedArray::<u32, Arity16>::from_bitmap_fn(bitmap16(&[]), |_| {
+            panic!("an empty bitmap must not call `f`")
+        });
+        assert!(p.is_empty());
+        assert_eq!(p.allocated_size(), 0);
+    }
+
+    #[test]
+    fn try_from_bitmap_fn_propagates_first_err() {
+        let mut calls = 0usize;
+        let r = PackedArray::<u32, Arity16>::try_from_bitmap_fn(bitmap16(&[1, 3, 5]), |i| {
+            calls += 1;
+            if calls == 2 {
+                Err("x")
+            } else {
+                Ok(u32::from(i.as_u8()))
+            }
+        });
+        assert_eq!(r, Err("x"));
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn from_bitmap_fn_panic_drops_produced() {
+        use std::panic;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut calls = 0usize;
+        // By the third call, the first two calls have produced two values.
+        let r = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            PackedArray::<Counted, Arity16>::from_bitmap_fn(bitmap16(&[0, 4, 8, 12]), |_| {
+                calls += 1;
+                assert!(calls != 3, "boom");
+                Counted(counter.clone())
+            })
+        }));
+        assert!(r.is_err());
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn try_from_bitmap_fn_err_drops_produced() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut calls = 0usize;
+        // By the third call, the first two calls have produced two values.
+        let r =
+            PackedArray::<Counted, Arity16>::try_from_bitmap_fn(bitmap16(&[0, 4, 8, 12]), |_| {
+                calls += 1;
+                if calls == 3 {
+                    Err(())
+                } else {
+                    Ok(Counted(counter.clone()))
+                }
+            });
+        assert!(r.is_err());
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    /// A panic before any value is produced leaves a builder that owns an
+    /// allocated but empty block; unwinding must free it (Miri leak check).
+    #[test]
+    fn from_bitmap_fn_panics_on_first_call() {
+        use std::panic;
+
+        let r = panic::catch_unwind(|| {
+            PackedArray::<u32, Arity16>::from_bitmap_fn(bitmap16(&[0, 1]), |_| -> u32 {
+                panic!("boom")
+            })
+        });
+        assert!(r.is_err());
     }
 }

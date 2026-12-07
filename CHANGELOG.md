@@ -20,6 +20,12 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) — while at
   `packed::FinishError`: `finish` with fewer than `count` values pushed
   reports the expected and pushed counts, dropping the pushed values. All three
   implement `core::error::Error`.
+- `PackedArray::from_bitmap_fn(bitmap, f)` and
+  `PackedArray::try_from_bitmap_fn(bitmap, f)`: build a `PackedArray` with an
+  element at each set bit of a bitmap the caller already holds, calling `f`
+  once per set bit in ascending index order. Both are built on
+  `PackedArray::builder`. `try_from_bitmap_fn` returns the first `Err` from
+  `f`, dropping the values already produced.
 
 ### Fixed
 

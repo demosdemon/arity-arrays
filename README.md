@@ -304,6 +304,13 @@ let built = decode(2, &[(1, 10), (9, 90)]).expect("well-formed records");
 assert_eq!(built.get(U4::new_masked(9)), Some(&90));
 assert!(decode(2, &[(9, 90), (1, 10)]).is_err()); // out of order
 assert!(decode(2, &[(1, 10)]).is_err()); // one record short
+
+// Holding the present-slot bitmap first (bits 1 and 9 here), `from_bitmap_fn`
+// calls its closure once per set bit, ascending; `try_from_bitmap_fn` takes a
+// fallible closure and returns its first error.
+let from_bits =
+    PackedArray::<u32, Arity16>::from_bitmap_fn(0b10_0000_0010, |i| u32::from(i.as_u8()) * 10);
+assert_eq!(from_bits, built);
 ```
 
 ## Cargo features

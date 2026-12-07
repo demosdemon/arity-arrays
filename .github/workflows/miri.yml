@@ -61,6 +61,8 @@ jobs:
             args: -p arity-arrays --test mutation -- _arity256
           - name: trie
             args: -p arity-arrays --test trie_internals
+          - name: builder
+            args: -p arity-arrays --test builder
           # arity-tries: the model binary is the heaviest (~45 CPU-hours of
           # Miri at 256 cases on a slow runner, measured 2026-11), so it
           # splits three ways. The

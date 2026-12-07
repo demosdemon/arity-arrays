@@ -149,6 +149,20 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "builder-16"
+path = "fuzz_targets/builder_16.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "builder-256"
+path = "fuzz_targets/builder_256.rs"
+test = false
+doc = false
+bench = false
+
 # Build the fuzz target with debug assertions and overflow checks on.
 [profile.release]
 debug = true
