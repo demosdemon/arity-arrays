@@ -59,12 +59,14 @@ struct Inner<A: Arity, T> {
 ///
 /// Every allocating operation — `insert`, `Clone`, and every `From` conversion
 /// that builds a `PackedArray` — requires
-/// `size_of::<T>() * A::LEN <= isize::MAX`. A `T` large enough to cross that
-/// bound (tens of petabytes per element on 64-bit for `A::LEN == 256`) makes
-/// those operations panic on capacity overflow — mirroring
-/// `Vec::with_capacity`'s overflow behavior, though the panic message text
-/// differs (see `alloc_layout`). This is unreachable for any practical
-/// element type.
+/// `size_of::<T>() * A::LEN <= isize::MAX`. `builder` allocates only for a
+/// non-zero `count` and computes its block layout from that `count` (at most
+/// `A::LEN`), so it requires only `size_of::<T>() * count <= isize::MAX`. A
+/// `T` large enough to cross these bounds (tens of petabytes per element on
+/// 64-bit for `A::LEN == 256`) makes those operations panic on capacity
+/// overflow — mirroring `Vec::with_capacity`'s overflow behavior, though the
+/// panic message text differs (see `alloc_layout`). This is unreachable for
+/// any practical element type.
 pub struct PackedArray<T, A: Arity>(
     Option<NonNull<Inner<A, T>>>,
     PhantomData<alloc::boxed::Box<T>>,
@@ -105,6 +107,10 @@ unsafe fn data_ptr<A: Arity, T>(inner: NonNull<Inner<A, T>>) -> *mut T {
 /// single definition of the block layout: every block allocation goes through
 /// it, and [`FreeOnDrop`] frees with the same `alloc_layout` call.
 ///
+/// Callers: [`alloc_block`], and [`PackedArray::builder`], whose
+/// [`PackedBuilder`] fills the element slots first and writes the header in
+/// [`finish`](PackedBuilder::finish), once the bitmap is complete.
+///
 /// # Safety
 /// `count` must be `> 0` (an allocated `PackedArray` is never empty; see the
 /// type-level `bitmap != ZERO` invariant). Before the block is observed as a
@@ -137,9 +143,11 @@ unsafe fn alloc_uninit<A: Arity, T>(count: usize) -> NonNull<Inner<A, T>> {
 /// leaving the `count` element slots uninitialised. Returns the base `Inner`.
 ///
 /// This is [`alloc_uninit`] plus the header write, the layout/header protocol
-/// shared by every block-allocating operation: the three constructors
-/// (`From<FixedArray>`, `From<&FixedArray>`, `Clone`), plus `insert`'s grow
-/// path and `remove`'s shrink path.
+/// shared by every block-allocating operation that knows its bitmap before
+/// filling: the three constructors (`From<FixedArray>`, `From<&FixedArray>`,
+/// `Clone`), plus `insert`'s grow path and `remove`'s shrink path.
+/// [`PackedBuilder`] learns its bitmap one push at a time, so it calls
+/// `alloc_uninit` directly and writes the header in `finish`.
 ///
 /// # Safety
 /// `count` must be `> 0` (an allocated `PackedArray` is never empty; see the
@@ -193,26 +201,32 @@ impl<A: Arity, T> Drop for FreeOnDrop<A, T> {
     }
 }
 
-/// Drop guard for the fill phase of a block allocated by [`alloc_block`]. When
-/// dropped it drops the `initialized` leading elements and frees the block;
-/// callers `core::mem::forget` it once the fill completes.
+/// Drop guard for the fill phase of a block allocated by [`alloc_block`] or
+/// [`alloc_uninit`]. When dropped it drops the `initialized` leading elements
+/// and frees the block; it never reads the header, so the header may still be
+/// unwritten.
 ///
-/// Only the `Clone` impl and `From<&FixedArray<Option<T>, A>>` need this
-/// guard: both run user code (`T::clone`) mid-fill, which can panic and leave
-/// a partially-initialised block. The owned `From<FixedArray<Option<T>, A>>`
-/// only moves values out of `Some` and drops `None`s — neither runs user code
-/// — so it fills unguarded. The in-place mutators (`insert`/`remove`) need no
-/// such guard either — their element relocation is `ptr::copy` of bits, which
-/// runs no user code and so cannot panic mid-way, and their only fallible step
+/// The `Clone` impl and `From<&FixedArray<Option<T>, A>>` use this guard
+/// because both run user code (`T::clone`) mid-fill, which can panic and leave
+/// a partially-initialised block; they `core::mem::forget` it once the fill
+/// completes. [`PackedBuilder`]'s `Drop` constructs one and drops it at once,
+/// on ordinary control flow, to clean up a build that was abandoned or
+/// finished short.
+///
+/// The owned `From<FixedArray<Option<T>, A>>` conversion only moves values out
+/// of `Some` and drops `None`s — neither runs user code — so it fills
+/// unguarded. The in-place mutators (`insert`/`remove`) need no such guard
+/// either — their element relocation is `ptr::copy` of bits, which runs no
+/// user code and so cannot panic mid-way, and their only fallible step
 /// (allocation) happens before any moves occur.
 ///
 /// Its `Drop` impl creates a [`FreeOnDrop`] **before** dropping the
 /// initialised prefix, so an element destructor that panics still frees the
-/// block. Both callers `core::mem::forget` the guard on success, so it runs
-/// only while unwinding from a `T::clone` panic, where a second panic from an
-/// element destructor aborts. The ordering matters when the guard is dropped
-/// on ordinary control flow; there a panicking destructor would otherwise skip
-/// the deallocation and leak the block.
+/// block. In the two fill callers the guard runs only while unwinding from a
+/// `T::clone` panic, where a second panic from an element destructor aborts.
+/// The ordering matters for `PackedBuilder`, which drops the guard on ordinary
+/// control flow; there a panicking destructor would otherwise skip the
+/// deallocation and leak the block.
 struct FillGuard<A: Arity, T> {
     inner: NonNull<Inner<A, T>>,
     initialized: usize,
@@ -242,6 +256,100 @@ impl<T, A: Arity> PackedArray<T, A> {
     #[must_use]
     pub const fn new() -> Self {
         Self(None, PhantomData)
+    }
+
+    /// Starts building an array of exactly `count` elements, pushed in
+    /// strictly ascending index order; see [`PackedBuilder`].
+    ///
+    /// Returns `None` if and only if `count > A::LEN`, a count no array of
+    /// this arity can hold. A `count` of `0` allocates nothing, and the
+    /// builder finishes as an empty array. Otherwise the block for `count`
+    /// elements is allocated here, once, and each [`push`](PackedBuilder::push)
+    /// writes straight into its next slot: no full-width
+    /// `FixedArray<Option<T>, A>` temporary (which
+    /// [`collect`](PackedArray::from_iter) stages through) and no
+    /// reallocation per element (which repeated [`insert`](Self::insert)
+    /// performs).
+    ///
+    /// # Panics
+    ///
+    /// Panics on capacity overflow, if `size_of::<T>() * count > isize::MAX` —
+    /// see the type-level note.
+    ///
+    /// # Examples
+    ///
+    /// A decoder that reads a count and then that many `(index, value)`
+    /// records, treating a count wider than the arity, an out-of-order or
+    /// repeated index, or a short record list as corruption:
+    ///
+    /// ```
+    /// use arity_arrays::Arity16;
+    /// use arity_arrays::PackedArray;
+    /// use arity_arrays::index::U4;
+    /// use arity_arrays::packed::FinishError;
+    /// use arity_arrays::packed::PushError;
+    ///
+    /// #[derive(Debug)]
+    /// enum DecodeError {
+    ///     TooMany(usize),
+    ///     BadIndex(u8),
+    ///     Push(PushError<u32>),
+    ///     Finish(FinishError),
+    /// }
+    ///
+    /// impl From<PushError<u32>> for DecodeError {
+    ///     fn from(e: PushError<u32>) -> Self {
+    ///         Self::Push(e)
+    ///     }
+    /// }
+    ///
+    /// impl From<FinishError> for DecodeError {
+    ///     fn from(e: FinishError) -> Self {
+    ///         Self::Finish(e)
+    ///     }
+    /// }
+    ///
+    /// fn decode(
+    ///     count: usize,
+    ///     records: &[(u8, u32)],
+    /// ) -> Result<PackedArray<u32, Arity16>, DecodeError> {
+    ///     let mut builder = PackedArray::builder(count).ok_or(DecodeError::TooMany(count))?;
+    ///     for &(raw, value) in records {
+    ///         let index = U4::try_new(raw).ok_or(DecodeError::BadIndex(raw))?;
+    ///         builder.push(index, value)?;
+    ///     }
+    ///     Ok(builder.finish()?)
+    /// }
+    ///
+    /// let p = decode(2, &[(3, 30), (9, 90)]).expect("well-formed");
+    /// assert_eq!(p.get(U4::new_masked(9)), Some(&90));
+    ///
+    /// assert!(matches!(decode(17, &[]), Err(DecodeError::TooMany(17))));
+    /// assert!(matches!(decode(2, &[(9, 90), (3, 30)]), Err(DecodeError::Push(_))));
+    /// assert!(matches!(decode(2, &[(3, 30)]), Err(DecodeError::Finish(_))));
+    /// ```
+    #[must_use]
+    pub fn builder(count: usize) -> Option<PackedBuilder<T, A>> {
+        if count > A::LEN {
+            return None;
+        }
+        let inner = if count == 0 {
+            None
+        } else {
+            // SAFETY: `count > 0` on this branch. The builder's invariant
+            // tracks the initialised slots, and `finish` writes the header
+            // (with `count_ones() == count`) only once all `count` slots are
+            // initialised; otherwise `Drop` frees the block.
+            Some(unsafe { alloc_uninit::<A, T>(count) })
+        };
+        Some(PackedBuilder {
+            inner,
+            bitmap: A::Bitmap::ZERO,
+            last: None,
+            len: 0,
+            count,
+            _owns: PhantomData,
+        })
     }
 
     /// Returns the bitmap of present slots (`A::Bitmap::ZERO` when empty).
@@ -608,6 +716,320 @@ impl<T, A: Arity> PackedArray<T, A> {
     }
 }
 
+/// Builds a [`PackedArray`] of a count known up front, one element at a time
+/// in strictly ascending index order. Created by [`PackedArray::builder`].
+///
+/// For a non-zero `count`, the builder allocates the exact-size block once,
+/// when it is created, and [`push`](Self::push) writes each value into the
+/// next slot of that block. [`finish`](Self::finish) then hands the block to
+/// the array without copying or reallocating. A zero `count` allocates
+/// nothing and finishes as an empty array. Neither step stages the elements in
+/// a full-width `FixedArray<Option<T>, A>` temporary, as
+/// [`collect`](PackedArray::from_iter) does.
+///
+/// # Ordering and errors
+///
+/// Every index must be strictly greater than the one pushed before it, and
+/// exactly `count` values must be pushed before `finish` succeeds. The order is
+/// strict, rather than sorting or last-write-wins, because `PackedArray`
+/// stores its elements in ascending index order and the input this builder
+/// serves (a decoder reading untrusted bytes, or a walk of another sorted
+/// container) already arrives ascending. For untrusted input a descending or
+/// repeated index, too many values, or too few is exactly the corruption a
+/// decoder should report rather than silently repair, so each one is an
+/// error: [`PushError`] (with a [`PushErrorKind`]) from `push`, or
+/// [`FinishError`] from `finish`.
+///
+/// A failed `push` leaves the builder unchanged and hands the rejected value
+/// back, so the caller may keep pushing. This cannot produce a half-valid
+/// array, because `finish` still requires exactly `count` strictly ascending
+/// pushes. A decoder that treats any error as corruption propagates it with
+/// `?`, which drops the builder. Resuming serves a caller that merges a sorted
+/// source containing duplicates first-wins: it discards the value an
+/// [`OutOfOrder`](PushErrorKind::OutOfOrder) error hands back and continues.
+///
+/// Dropping the builder, or a `finish` that fails, drops every value pushed so
+/// far and frees the block. If an element's destructor panics while those
+/// values are being dropped, the panic propagates out of the drop (or out of
+/// `finish`) after every remaining value has been dropped and the block freed.
+#[must_use = "dropping a builder drops the pushed values; call `finish` to obtain the array"]
+pub struct PackedBuilder<T, A: Arity> {
+    /// The block under construction; `None` if and only if `count == 0`.
+    ///
+    /// Invariant: when `Some`, a live block from `alloc_uninit::<A, T>(count)`
+    /// owned by this builder, whose slots `0..len` are initialised, whose
+    /// remaining slots are uninitialised, and whose header `bitmap` is not yet
+    /// written.
+    inner: Option<NonNull<Inner<A, T>>>,
+    /// Exactly the `len` indices pushed so far.
+    bitmap: A::Bitmap,
+    /// The most recently pushed index (the greatest so far), or `None` before
+    /// the first push.
+    last: Option<A::Index>,
+    /// Number of values pushed; `len <= count`.
+    len: usize,
+    /// The element count the block was allocated for.
+    count: usize,
+    /// Marks ownership of the pushed `T`s for drop check and auto traits.
+    _owns: PhantomData<alloc::boxed::Box<T>>,
+}
+
+impl<T, A: Arity> PackedBuilder<T, A> {
+    /// Writes `value` into the next slot as the element at `index`.
+    ///
+    /// # Errors
+    ///
+    /// Hands `value` back in a [`PushError`] and leaves the builder unchanged
+    /// if the builder already holds `count` values
+    /// ([`Full`](PushErrorKind::Full)), or else if `index` is not strictly
+    /// greater than every index pushed so far
+    /// ([`OutOfOrder`](PushErrorKind::OutOfOrder); this covers a repeated
+    /// index). `Full` is checked first: a full builder accepts no index at
+    /// all, so reporting the ordering would point at the wrong defect.
+    pub fn push(&mut self, index: A::Index, value: T) -> Result<(), PushError<T>> {
+        // `inner` is `None` only when `count == 0`, where `len == count` holds,
+        // so filtering on `len < count` makes the `Some` arm exactly the
+        // "room remains" case.
+        let Some(inner) = self.inner.filter(|_| self.len < self.count) else {
+            return Err(PushError {
+                kind: PushErrorKind::Full,
+                value,
+            });
+        };
+        if self.last >= Some(index) {
+            return Err(PushError {
+                kind: PushErrorKind::OutOfOrder,
+                value,
+            });
+        }
+        // SAFETY: `len < count`, so per the builder invariant `inner` is a
+        // live block from `alloc_uninit::<A, T>(count)` and slot `len` is in
+        // bounds and uninitialised. `write` runs no user code, so no partial
+        // state is observable; the three updates below complete the step.
+        unsafe { data_ptr(inner).add(self.len).write(value) };
+        self.len += 1;
+        self.bitmap = self.bitmap.with_bit(index);
+        self.last = Some(index);
+        Ok(())
+    }
+
+    /// Returns the number of values pushed so far.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` if no value has been pushed yet.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the number of values still to push before
+    /// [`finish`](Self::finish) succeeds (`count - len`).
+    #[must_use]
+    pub const fn remaining(&self) -> usize {
+        self.count - self.len
+    }
+
+    /// Completes the build, returning an array of exactly `count` elements.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`FinishError`] if fewer than `count` values were pushed. The
+    /// builder is consumed either way: on error the pushed values are dropped
+    /// and the block is freed. If an element's destructor panics while those
+    /// values are being dropped, the panic propagates out of `finish` after
+    /// every remaining value has been dropped and the block freed.
+    pub fn finish(self) -> Result<PackedArray<T, A>, FinishError> {
+        if self.len < self.count {
+            // `self` drops on return; `Drop` drops the pushed values and frees
+            // the block.
+            return Err(FinishError {
+                expected: self.count,
+                pushed: self.len,
+            });
+        }
+        // The block now passes to the array, so the builder's `Drop` must not
+        // run.
+        let this = ManuallyDrop::new(self);
+        let Some(inner) = this.inner else {
+            return Ok(PackedArray::new());
+        };
+        debug_assert_eq!(this.bitmap.count_ones() as usize, this.count);
+        // SAFETY: `inner` is a live block from `alloc_uninit::<A, T>(count)`
+        // whose `count` slots are all initialised (`len == count`). Writing
+        // the bitmap initialises the header, as `alloc_block` does. The
+        // header then satisfies `PackedArray`'s invariant: `count > 0` (inner
+        // is `Some`), and strictly ascending pushes set `count` distinct bits,
+        // so `bitmap.count_ones() == count` and `bitmap != ZERO`.
+        unsafe { (&raw mut (*inner.as_ptr()).bitmap).write(this.bitmap) };
+        Ok(PackedArray(Some(inner), PhantomData))
+    }
+}
+
+impl<T, A: Arity> Drop for PackedBuilder<T, A> {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner else { return };
+        // `inner` is a live `alloc_uninit::<A, T>(count)` block that this
+        // builder exclusively owns, with `len` initialised leading slots, as
+        // `FillGuard` requires. Its `Drop` drops those slots and frees the
+        // block, freeing it even if an element destructor panics. It reads
+        // no header, so the unwritten bitmap is never observed.
+        drop(FillGuard {
+            inner,
+            initialized: self.len,
+            capacity: self.count,
+        });
+    }
+}
+
+/// Reports the progress counts only; the pushed values are not shown, so no
+/// `T: Debug` bound is needed.
+impl<T, A: Arity> core::fmt::Debug for PackedBuilder<T, A> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PackedBuilder")
+            .field("len", &self.len)
+            .field("remaining", &self.remaining())
+            .finish_non_exhaustive()
+    }
+}
+
+// SAFETY: the builder exclusively owns its block and the `T`s pushed into it,
+// and stores an `A::Bitmap` and an `Option<A::Index>` by value. Sending it
+// moves exactly those values to another thread, so it is sound when `T`,
+// `A::Bitmap`, and `A::Index` are all `Send`, which the bounds require. The
+// `A::Index` bound is spelled out rather than inferred from the index types
+// `arity-index` provides today, so the compiler checks it.
+unsafe impl<T: Send, A: Arity> Send for PackedBuilder<T, A>
+where
+    A::Bitmap: Send,
+    A::Index: Send,
+{
+}
+// SAFETY: a shared reference yields no `&T` (only the `len` and `remaining`
+// counts) and the builder has no interior mutability, so sharing it shares
+// only the stored `T`s, `A::Bitmap`, and `Option<A::Index>`. This is sound
+// when `T`, `A::Bitmap`, and `A::Index` are all `Sync`, which the bounds
+// require.
+unsafe impl<T: Sync, A: Arity> Sync for PackedBuilder<T, A>
+where
+    A::Bitmap: Sync,
+    A::Index: Sync,
+{
+}
+
+// The builder holds `Option<NonNull<Inner<A, T>>>` plus a zero-sized
+// `PhantomData<Box<T>>` marker, so the compiler's auto-derived
+// `UnwindSafe`/`RefUnwindSafe` impls would require the heap-allocated
+// `Inner<A, T>` to be `RefUnwindSafe`, i.e. both `T` and `A::Bitmap`. These
+// hand-written impls bound only `T`, matching `PackedArray` and deliberately
+// dropping the implicit `A::Bitmap: RefUnwindSafe` requirement (which `Arity`
+// does not guarantee): the builder owns its pushed values with no shared or
+// cyclic state, and a failed `push` changes nothing, so unwind-safety follows
+// from `T` alone.
+impl<T: core::panic::UnwindSafe, A: Arity> core::panic::UnwindSafe for PackedBuilder<T, A> {}
+impl<T: core::panic::RefUnwindSafe, A: Arity> core::panic::RefUnwindSafe for PackedBuilder<T, A> {}
+
+/// Why [`PackedBuilder::push`] rejected a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PushErrorKind {
+    /// The index was not strictly greater than every index already pushed.
+    /// This includes repeating an index.
+    OutOfOrder,
+    /// The builder already holds the `count` values it was created for.
+    Full,
+}
+
+impl core::fmt::Display for PushErrorKind {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::OutOfOrder => {
+                "index out of order: not strictly greater than the previously pushed index"
+            }
+            Self::Full => "builder full: already holds the count of values it was created with",
+        })
+    }
+}
+
+impl core::error::Error for PushErrorKind {}
+
+/// The error returned by [`PackedBuilder::push`]: the reason the value was
+/// rejected, and the value itself, handed back.
+///
+/// `Debug` shows only the [`kind`](Self::kind), never the value, so this type
+/// implements [`Error`](core::error::Error) without a `T: Debug` bound (as
+/// `std::sync::mpsc::SendError` does).
+pub struct PushError<T> {
+    kind: PushErrorKind,
+    value: T,
+}
+
+impl<T> PushError<T> {
+    /// Returns why the value was rejected.
+    #[must_use]
+    pub const fn kind(&self) -> PushErrorKind {
+        self.kind
+    }
+
+    /// Returns the rejected value.
+    #[must_use]
+    pub fn into_value(self) -> T {
+        self.value
+    }
+}
+
+impl<T> core::fmt::Debug for PushError<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("PushError")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T> core::fmt::Display for PushError<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.kind, f)
+    }
+}
+
+impl<T> core::error::Error for PushError<T> {}
+
+/// The error returned by [`PackedBuilder::finish`] when fewer values were
+/// pushed than the builder was created for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinishError {
+    expected: usize,
+    pushed: usize,
+}
+
+impl FinishError {
+    /// Returns the `count` the builder was created with.
+    #[must_use]
+    pub const fn expected(&self) -> usize {
+        self.expected
+    }
+
+    /// Returns the number of values pushed before `finish`.
+    #[must_use]
+    pub const fn pushed(&self) -> usize {
+        self.pushed
+    }
+}
+
+impl core::fmt::Display for FinishError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "builder finished with too few values: expected {}, pushed {}",
+            self.expected, self.pushed,
+        )
+    }
+}
+
+impl core::error::Error for FinishError {}
+
 /// Indexes a present element, panicking if the slot is absent.
 ///
 /// Mirrors [`BTreeMap`](alloc::collections::BTreeMap) and `std`'s `HashMap`,
@@ -650,6 +1072,12 @@ impl<T, A: Arity> FromIterator<(A::Index, T)> for PackedArray<T, A> {
     /// [`insert`](PackedArray::insert) would instead reallocate for every new
     /// element. The trade is a full-width `FixedArray<Option<T>, A>` temporary
     /// — the same one `From<GappedArray<T, A>>` already materializes.
+    ///
+    /// A caller that knows the element count up front and yields indices in
+    /// strictly ascending order can use [`PackedArray::builder`] instead: it
+    /// allocates the exact-size block once and writes each value straight
+    /// into it, with no temporary, and it reports a repeated or out-of-order
+    /// index as an error rather than keeping the last value.
     fn from_iter<I: IntoIterator<Item = (A::Index, T)>>(iter: I) -> Self {
         let mut staged = FixedArray::<Option<T>, A>::new();
         for (index, value) in iter {
@@ -1575,13 +2003,6 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
 
-        struct Counted(Arc<AtomicUsize>);
-        impl Drop for Counted {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
         let counter = Arc::new(AtomicUsize::new(0));
         let mut src = FixedArray::<Option<Counted>, Arity16>::new();
         src[U4::new_masked(2)] = Some(Counted(counter.clone()));
@@ -1590,6 +2011,21 @@ mod tests {
         assert_eq!(counter.load(Ordering::SeqCst), 0);
         drop(p);
         assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    /// Counts its drops in a shared counter; clones share the counter.
+    struct Counted(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Clone for Counted {
+        fn clone(&self) -> Self {
+            Self(self.0.clone())
+        }
+    }
+
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     /// Counts its drops in a shared counter and panics when it is the
@@ -1677,18 +2113,6 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
-
-        struct Counted(Arc<AtomicUsize>);
-        impl Clone for Counted {
-            fn clone(&self) -> Self {
-                Self(self.0.clone())
-            }
-        }
-        impl Drop for Counted {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
 
         let counter = Arc::new(AtomicUsize::new(0));
         let mut src = FixedArray::<Option<Counted>, Arity16>::new();
@@ -2193,5 +2617,307 @@ mod tests {
         );
         drop(taken); // drops the two the caller took
         assert_eq!(drops.load(Relaxed), 4, "no double drop, no leak");
+    }
+
+    /// Pushes `(index, value)` pairs into an `Arity16` builder, failing the
+    /// test on the first rejected push.
+    fn push_all<T>(
+        builder: &mut PackedBuilder<T, Arity16>,
+        pairs: impl IntoIterator<Item = (u8, T)>,
+    ) {
+        for (i, v) in pairs {
+            builder
+                .push(U4::new_masked(i), v)
+                .expect("push within count, ascending");
+        }
+    }
+
+    /// A builder of 4 holding three `Bomb`s whose second drop panics.
+    fn bomb_builder(
+        drops: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> PackedBuilder<Bomb, Arity16> {
+        let mut b = PackedArray::<Bomb, Arity16>::builder(4).expect("4 <= 16");
+        push_all(
+            &mut b,
+            (0..3u8).map(|i| {
+                (i, Bomb {
+                    drops: drops.clone(),
+                    boom_at: 1,
+                })
+            }),
+        );
+        b
+    }
+
+    #[test]
+    fn builder_builds_ascending() {
+        let pairs = [(1u8, 10u32), (4, 40), (14, 140)];
+        let mut b = PackedArray::<u32, Arity16>::builder(3).expect("3 <= 16");
+        push_all(&mut b, pairs);
+        let built = b.finish().expect("all three pushed");
+
+        let collected: PackedArray<u32, Arity16> = pairs
+            .into_iter()
+            .map(|(i, v)| (U4::new_masked(i), v))
+            .collect();
+        assert_eq!(built, collected);
+        let bits: alloc::vec::Vec<u8> = built.bitmap().bits().map(U4::as_u8).collect();
+        assert_eq!(bits, alloc::vec![1, 4, 14]);
+    }
+
+    #[test]
+    fn builder_len_and_remaining() {
+        let mut b = PackedArray::<u32, Arity16>::builder(3).expect("3 <= 16");
+        assert_eq!((b.len(), b.remaining(), b.is_empty()), (0, 3, true));
+        for (step, i) in [2u8, 5, 11].into_iter().enumerate() {
+            b.push(U4::new_masked(i), u32::from(i)).expect("ascending");
+            assert_eq!(b.len(), step + 1);
+            assert_eq!(b.remaining(), 2 - step);
+            assert!(!b.is_empty());
+        }
+    }
+
+    #[test]
+    fn builder_rejects_count_over_len() {
+        assert!(PackedArray::<u8, Arity16>::builder(17).is_none());
+        assert!(PackedArray::<u8, Arity16>::builder(16).is_some());
+        assert!(PackedArray::<u8, Arity256>::builder(257).is_none());
+    }
+
+    #[test]
+    fn builder_zero_count() {
+        let mut b = PackedArray::<u8, Arity16>::builder(0).expect("0 <= 16");
+        let e = b
+            .push(U4::new_masked(0), 7)
+            .expect_err("zero-count builder is full");
+        assert_eq!(e.kind(), PushErrorKind::Full);
+        assert_eq!(e.into_value(), 7);
+        let p = b
+            .finish()
+            .expect("a zero-count builder finishes with nothing pushed");
+        assert_eq!(p, PackedArray::new());
+        assert!(p.is_empty());
+        assert_eq!(p.allocated_size(), 0);
+    }
+
+    #[test]
+    fn builder_out_of_order_and_duplicate_are_recoverable() {
+        let mut b = PackedArray::<u8, Arity16>::builder(2).expect("2 <= 16");
+        b.push(U4::new_masked(5), 50).expect("first push");
+
+        let e = b.push(U4::new_masked(3), 3).expect_err("descending");
+        assert_eq!(e.kind(), PushErrorKind::OutOfOrder);
+        assert_eq!(e.into_value(), 3);
+        let e = b.push(U4::new_masked(5), 55).expect_err("duplicate");
+        assert_eq!(e.kind(), PushErrorKind::OutOfOrder);
+        assert_eq!(
+            (b.len(), b.remaining()),
+            (1, 1),
+            "failed pushes change nothing"
+        );
+
+        b.push(U4::new_masked(6), 60)
+            .expect("ascending after errors");
+        let p = b.finish().expect("both pushed");
+        let got: alloc::vec::Vec<(u8, u8)> =
+            p.iter_present().map(|(i, &v)| (i.as_u8(), v)).collect();
+        assert_eq!(got, alloc::vec![(5, 50), (6, 60)]);
+    }
+
+    #[test]
+    fn builder_full_wins_over_out_of_order() {
+        let mut b = PackedArray::<u8, Arity16>::builder(1).expect("1 <= 16");
+        b.push(U4::new_masked(5), 5).expect("first push");
+        let e = b.push(U4::new_masked(3), 3).expect_err("full");
+        assert_eq!(e.kind(), PushErrorKind::Full);
+    }
+
+    #[test]
+    fn builder_short_finish_reports_counts() {
+        let mut b = PackedArray::<u8, Arity16>::builder(3).expect("3 <= 16");
+        b.push(U4::new_masked(2), 2).expect("first push");
+        let e = b.finish().expect_err("one of three pushed");
+        assert_eq!(e.expected(), 3);
+        assert_eq!(e.pushed(), 1);
+    }
+
+    #[test]
+    fn builder_full_width_arity256() {
+        let mut b = PackedArray::<u16, Arity256>::builder(256).expect("256 <= 256");
+        for i in 0..=255u8 {
+            b.push(i, u16::from(i)).expect("ascending, within count");
+        }
+        assert_eq!(b.remaining(), 0);
+        let e = b.push(255, 0).expect_err("full");
+        assert_eq!(e.kind(), PushErrorKind::Full);
+        let p = b.finish().expect("all 256 pushed");
+        assert_eq!(p.count(), 256);
+        assert_eq!(p.get(0), Some(&0));
+        assert_eq!(p.get(255), Some(&255));
+    }
+
+    #[test]
+    fn builder_drop_drops_pushed() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut b = PackedArray::<Counted, Arity16>::builder(3).expect("3 <= 16");
+        push_all(&mut b, [
+            (1, Counted(counter.clone())),
+            (2, Counted(counter.clone())),
+        ]);
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
+        drop(b);
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn builder_short_finish_drops_pushed() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut b = PackedArray::<Counted, Arity16>::builder(3).expect("3 <= 16");
+        push_all(&mut b, [
+            (1, Counted(counter.clone())),
+            (2, Counted(counter.clone())),
+        ]);
+        let Err(e) = b.finish() else {
+            panic!("two of three pushed must fail to finish");
+        };
+        assert_eq!((e.expected(), e.pushed()), (3, 2));
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    /// Dropping a partly filled builder whose element `Drop` panics must still
+    /// drop every pushed element and free the block. The block leak is visible
+    /// only to Miri's leak checker.
+    #[test]
+    fn builder_drop_panic_frees_block() {
+        use std::panic;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let b = bomb_builder(&drops);
+        let r = panic::catch_unwind(panic::AssertUnwindSafe(|| drop(b)));
+        assert!(r.is_err());
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+    }
+
+    /// A short `finish` drops the builder; an element `Drop` that panics there
+    /// must still drop every pushed element and free the block (Miri leak
+    /// check).
+    #[test]
+    fn builder_short_finish_panic_frees_block() {
+        use std::panic;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let b = bomb_builder(&drops);
+        let r = panic::catch_unwind(panic::AssertUnwindSafe(|| drop(b.finish())));
+        assert!(r.is_err());
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
+    }
+
+    /// A builder dropped before any push still owns its allocated block and
+    /// must free it (Miri leak check).
+    #[test]
+    fn builder_dropped_empty_frees_block() {
+        let b = PackedArray::<u32, Arity16>::builder(4).expect("4 <= 16");
+        assert!(b.is_empty());
+        drop(b);
+    }
+
+    #[test]
+    fn builder_zst_payload() {
+        let mut b = PackedArray::<(), Arity16>::builder(3).expect("3 <= 16");
+        push_all(&mut b, [(0, ()), (1, ()), (2, ())]);
+        let p = b.finish().expect("all three pushed");
+        assert_eq!(p.count(), 3);
+        let collected: PackedArray<(), Arity16> =
+            (0..3u8).map(|i| (U4::new_masked(i), ())).collect();
+        assert_eq!(p.allocated_size(), collected.allocated_size());
+    }
+
+    #[test]
+    fn builder_overaligned_payload() {
+        #[repr(align(64))]
+        struct Al(u8);
+
+        let mut b = PackedArray::<Al, Arity16>::builder(3).expect("3 <= 16");
+        push_all(&mut b, [(2, Al(20)), (7, Al(70)), (13, Al(130))]);
+        let p = b.finish().expect("all three pushed");
+        for (i, byte) in [(2u8, 20u8), (7, 70), (13, 130)] {
+            let r = p.get(U4::new_masked(i)).expect("pushed index is present");
+            assert_eq!(r.0, byte);
+            assert!(core::ptr::from_ref(r).is_aligned());
+        }
+    }
+
+    #[test]
+    fn builder_is_send_sync() {
+        const _: () = {
+            const fn assert_send_sync<X: Send + Sync>() {}
+            assert_send_sync::<PackedBuilder<u8, Arity16>>();
+            // `U256` is the only non-primitive bitmap backing; see
+            // `dense_types_are_send_sync`.
+            #[cfg(feature = "256")]
+            assert_send_sync::<PackedBuilder<u8, Arity256>>();
+        };
+    }
+
+    #[test]
+    fn builder_unwind_safety_matches_packed_array() {
+        use core::cell::Cell;
+        use core::panic::RefUnwindSafe;
+        use core::panic::UnwindSafe;
+
+        const _: () = {
+            const fn assert_unwind_safe<X: UnwindSafe>() {}
+            const fn assert_ref_unwind_safe<X: RefUnwindSafe>() {}
+            // `Cell<u8>` is `UnwindSafe` but not `RefUnwindSafe`: the bounds
+            // follow `T` alone, as `PackedArray`'s do, rather than the
+            // auto-derived `T: RefUnwindSafe` that `NonNull<Inner<A, T>>`
+            // would impose.
+            assert_unwind_safe::<PackedArray<Cell<u8>, Arity16>>();
+            assert_unwind_safe::<PackedBuilder<Cell<u8>, Arity16>>();
+            assert_ref_unwind_safe::<PackedBuilder<u8, Arity16>>();
+            #[cfg(feature = "256")]
+            assert_unwind_safe::<PackedBuilder<Cell<u8>, Arity256>>();
+        };
+    }
+
+    #[test]
+    fn push_error_is_error_without_debug_payload() {
+        struct NoDebug;
+
+        let mut b = PackedArray::<NoDebug, Arity16>::builder(0).expect("0 <= 16");
+        let e = b.push(U4::new_masked(0), NoDebug).expect_err("full");
+        let as_error: &dyn core::error::Error = &e;
+        assert!(std::format!("{as_error}").contains("full"), "{as_error}");
+        let debug = std::format!("{e:?}");
+        assert!(debug.contains("PushError"), "{debug}");
+        assert!(debug.contains("Full"), "{debug}");
+        assert!(!debug.contains("value"), "{debug}");
+
+        let kind: &dyn core::error::Error = &PushErrorKind::Full;
+        assert!(std::format!("{kind}").contains("full"), "{kind}");
+
+        let short = PackedArray::<u8, Arity16>::builder(2)
+            .expect("2 <= 16")
+            .finish()
+            .expect_err("none of two pushed");
+        let short: &dyn core::error::Error = &short;
+        assert!(
+            std::format!("{short}").contains("expected 2, pushed 0"),
+            "{short}"
+        );
     }
 }

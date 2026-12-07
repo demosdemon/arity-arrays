@@ -284,6 +284,26 @@ assert_eq!(collected[U4::new_masked(9)], 90);
 let pairs: Vec<(u8, u32)> =
     collected.into_iter().map(|(i, v)| (i.as_u8(), v)).collect();
 assert_eq!(pairs, vec![(1, 10), (9, 90)]);
+
+// Build from a known count: one exact-size allocation, no full-width
+// temporary, indices strictly ascending. A decoder of untrusted bytes
+// propagates every rejection (count too large, index out of order or
+// repeated, too few records) with `?`.
+fn decode(
+    count: usize,
+    records: &[(u8, u32)],
+) -> Result<PackedArray<u32, Arity16>, Box<dyn std::error::Error>> {
+    let mut builder = PackedArray::builder(count).ok_or("count exceeds the arity")?;
+    for &(raw, value) in records {
+        let index = U4::try_new(raw).ok_or("index out of range")?;
+        builder.push(index, value)?;
+    }
+    Ok(builder.finish()?)
+}
+let built = decode(2, &[(1, 10), (9, 90)]).expect("well-formed records");
+assert_eq!(built.get(U4::new_masked(9)), Some(&90));
+assert!(decode(2, &[(9, 90), (1, 10)]).is_err()); // out of order
+assert!(decode(2, &[(1, 10)]).is_err()); // one record short
 ```
 
 ## Cargo features

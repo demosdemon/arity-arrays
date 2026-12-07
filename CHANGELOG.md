@@ -7,6 +7,20 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) — while at
 
 ## [arity-arrays Unreleased]
 
+### Added
+
+- `PackedArray::builder(count)` and `packed::PackedBuilder`: build a
+  `PackedArray` of a count known up front, pushing `(index, value)` pairs in
+  strictly ascending index order. The builder makes one exact-size allocation,
+  stages nothing in a full-width `FixedArray<Option<T>, A>` temporary, and
+  never reallocates per element. `builder` returns `None` for a count wider
+  than the arity.
+- `packed::PushError` and `packed::PushErrorKind` (`OutOfOrder`, `Full`): a
+  rejected push hands the value back and leaves the builder unchanged.
+  `packed::FinishError`: `finish` with fewer than `count` values pushed
+  reports the expected and pushed counts, dropping the pushed values. All three
+  implement `core::error::Error`.
+
 ### Fixed
 
 - Documentation only. The `take_only_child` docs on `PackedArray` and
