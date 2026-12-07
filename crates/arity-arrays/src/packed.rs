@@ -75,8 +75,10 @@ impl_size_witness!(PackedArray);
 /// Base address of the element array within an `Inner` allocation.
 ///
 /// # Safety
-/// `inner` must point to a live allocation from `alloc_layout::<Inner<A, T>,
-/// T>(count)` with the `bitmap` field initialised.
+/// `inner` must point to a live allocation from [`alloc_uninit`] or
+/// [`alloc_block`]. The header `bitmap` need not be initialised: only the
+/// `data` field address is computed, through a raw place expression that
+/// neither reads the header nor forms a reference to it.
 ///
 /// Note: for `PackedArray`'s header — a single `bitmap` field ahead of the
 /// zero-sized `data` anchor — this field offset always equals the element-array
@@ -86,7 +88,7 @@ impl_size_witness!(PackedArray);
 /// (The two *can* diverge for a multi-field header: `GappedArray`'s trailing
 /// `cap_exp` byte gives its `Inner<Arity16, u8>` field offset 5 vs layout
 /// offset 6 — see `GappedArray`'s `data_ptr`.) Every element access goes
-/// through this function regardless, and `alloc_block` `debug_assert!`s the
+/// through this function regardless, and `alloc_uninit` `debug_assert!`s the
 /// block is sized to at least `offset_of!(Inner, data) + n * size_of::<T>()` —
 /// a forward guard should the header ever gain trailing padding.
 unsafe fn data_ptr<A: Arity, T>(inner: NonNull<Inner<A, T>>) -> *mut T {
@@ -96,21 +98,21 @@ unsafe fn data_ptr<A: Arity, T>(inner: NonNull<Inner<A, T>>) -> *mut T {
     unsafe { (&raw mut (*inner.as_ptr()).data).cast::<T>() }
 }
 
-/// Allocates a heap block for `count` elements and writes the header `bitmap`,
-/// leaving the `count` element slots uninitialised. Returns the base `Inner`.
+/// Allocates an uninitialised heap block for `count` elements: neither the
+/// header nor any element slot is written. Returns the base `Inner`.
 ///
-/// This is the single definition of the layout/header protocol shared by every
-/// block-allocating operation: the three constructors (`From<FixedArray>`,
-/// `From<&FixedArray>`, `Clone`), plus `insert`'s grow path and `remove`'s
-/// shrink path.
+/// Together with [`alloc_block`] (which adds the header write) this is the
+/// single definition of the block layout: every block allocation goes through
+/// it, and [`FreeOnDrop`] frees with the same `alloc_layout` call.
 ///
 /// # Safety
 /// `count` must be `> 0` (an allocated `PackedArray` is never empty; see the
-/// type-level `bitmap != ZERO` invariant) and equal to `bitmap.count_ones()`.
-/// The caller must initialise all `count` element slots before any read, and
-/// owns the allocation thereafter (dropping the elements and deallocating with
-/// `alloc_layout::<Inner<A, T>, T>(count)`).
-unsafe fn alloc_block<A: Arity, T>(bitmap: A::Bitmap, count: usize) -> NonNull<Inner<A, T>> {
+/// type-level `bitmap != ZERO` invariant). Before the block is observed as a
+/// `PackedArray`, the caller must write the header `bitmap` (with
+/// `bitmap.count_ones() == count`) and initialise all `count` element slots.
+/// The caller owns the allocation and frees it with
+/// `alloc_layout::<Inner<A, T>, T>(count)`.
+unsafe fn alloc_uninit<A: Arity, T>(count: usize) -> NonNull<Inner<A, T>> {
     let layout = alloc_layout::<Inner<A, T>, T>(count);
     // SAFETY: `layout.size() > 0` unconditionally (the `Inner<A, T>` header
     // alone is non-zero-sized); `alloc` returns null on failure, handled
@@ -118,10 +120,6 @@ unsafe fn alloc_block<A: Arity, T>(bitmap: A::Bitmap, count: usize) -> NonNull<I
     let Some(raw) = NonNull::new(unsafe { alloc(layout) }) else {
         handle_alloc_error(layout)
     };
-    let inner = raw.cast::<Inner<A, T>>();
-    // SAFETY: `inner` is freshly allocated and sized for `Inner<A, T>`; writing
-    // the bitmap initialises the header before any element.
-    unsafe { (&raw mut (*inner.as_ptr()).bitmap).write(bitmap) };
     // Forward guard (debug-only): all element access goes through `data_ptr`,
     // so the block must cover `offset_of!(Inner, data) + count *
     // size_of::<T>()`. `alloc_layout` already bounded `count *
@@ -132,11 +130,71 @@ unsafe fn alloc_block<A: Arity, T>(bitmap: A::Bitmap, count: usize) -> NonNull<I
             <= layout.size(),
         "data_ptr region must fit within the alloc_layout block",
     );
+    raw.cast::<Inner<A, T>>()
+}
+
+/// Allocates a heap block for `count` elements and writes the header `bitmap`,
+/// leaving the `count` element slots uninitialised. Returns the base `Inner`.
+///
+/// This is [`alloc_uninit`] plus the header write, the layout/header protocol
+/// shared by every block-allocating operation: the three constructors
+/// (`From<FixedArray>`, `From<&FixedArray>`, `Clone`), plus `insert`'s grow
+/// path and `remove`'s shrink path.
+///
+/// # Safety
+/// `count` must be `> 0` (an allocated `PackedArray` is never empty; see the
+/// type-level `bitmap != ZERO` invariant) and equal to `bitmap.count_ones()`.
+/// The caller must initialise all `count` element slots before any read, and
+/// owns the allocation thereafter (dropping the elements and deallocating with
+/// `alloc_layout::<Inner<A, T>, T>(count)`).
+unsafe fn alloc_block<A: Arity, T>(bitmap: A::Bitmap, count: usize) -> NonNull<Inner<A, T>> {
+    // SAFETY: `count > 0` per this function's precondition; the header is
+    // written next, and the element slots are the caller's to initialise.
+    let inner = unsafe { alloc_uninit::<A, T>(count) };
+    // SAFETY: `inner` is freshly allocated and sized for `Inner<A, T>`; writing
+    // the bitmap initialises the header before any element.
+    unsafe { (&raw mut (*inner.as_ptr()).bitmap).write(bitmap) };
     inner
 }
 
-/// Drop guard for the fill phase of a block allocated by [`alloc_block`]. On
-/// unwind it drops the `initialized` leading elements and frees the block;
+/// Deallocates a block from [`alloc_uninit`] (or [`alloc_block`]) when
+/// dropped, and does nothing else: it neither reads the header nor drops any
+/// element.
+///
+/// Every cleanup path that drops elements in place creates this guard
+/// **before** the `drop_in_place`: if an element destructor panics, the slice
+/// drop glue still drops the remaining elements, and unwinding then runs this
+/// guard, so the block is freed rather than leaked. A bare `dealloc` after the
+/// `drop_in_place` would be skipped by the unwind.
+///
+/// # Invariant
+/// Safe code can construct this guard, but its `Drop` is sound only when every
+/// construction site guarantees that `ptr` is a live block from
+/// [`alloc_uninit`] or [`alloc_block`] that the guard now owns exclusively for
+/// deallocation (nothing else frees it), and that `count` is that
+/// allocation's element count — the value passed to `alloc_uninit` — not the
+/// number of elements still live in it.
+struct FreeOnDrop<A: Arity, T> {
+    ptr: NonNull<Inner<A, T>>,
+    count: usize,
+}
+
+impl<A: Arity, T> Drop for FreeOnDrop<A, T> {
+    fn drop(&mut self) {
+        // SAFETY: every constructor of this guard passes a live block from
+        // `alloc_uninit::<A, T>(self.count)` that it owns; this is the block's
+        // sole deallocation, with the layout it was allocated with.
+        unsafe {
+            dealloc(
+                self.ptr.as_ptr().cast(),
+                alloc_layout::<Inner<A, T>, T>(self.count),
+            );
+        };
+    }
+}
+
+/// Drop guard for the fill phase of a block allocated by [`alloc_block`]. When
+/// dropped it drops the `initialized` leading elements and frees the block;
 /// callers `core::mem::forget` it once the fill completes.
 ///
 /// Only the `Clone` impl and `From<&FixedArray<Option<T>, A>>` need this
@@ -147,6 +205,14 @@ unsafe fn alloc_block<A: Arity, T>(bitmap: A::Bitmap, count: usize) -> NonNull<I
 /// such guard either — their element relocation is `ptr::copy` of bits, which
 /// runs no user code and so cannot panic mid-way, and their only fallible step
 /// (allocation) happens before any moves occur.
+///
+/// Its `Drop` impl creates a [`FreeOnDrop`] **before** dropping the
+/// initialised prefix, so an element destructor that panics still frees the
+/// block. Both callers `core::mem::forget` the guard on success, so it runs
+/// only while unwinding from a `T::clone` panic, where a second panic from an
+/// element destructor aborts. The ordering matters when the guard is dropped
+/// on ordinary control flow; there a panicking destructor would otherwise skip
+/// the deallocation and leak the block.
 struct FillGuard<A: Arity, T> {
     inner: NonNull<Inner<A, T>>,
     initialized: usize,
@@ -155,16 +221,18 @@ struct FillGuard<A: Arity, T> {
 
 impl<A: Arity, T> Drop for FillGuard<A, T> {
     fn drop(&mut self) {
+        let _free = FreeOnDrop::<A, T> {
+            ptr: self.inner,
+            count: self.capacity,
+        };
         // SAFETY: `inner` is a live allocation from `alloc_layout::<Inner<A,
-        // T>, T>(capacity)`; its `initialized` leading elements are
-        // initialised.
+        // T>, T>(capacity)` owned by this guard; its `initialized` leading
+        // elements are initialised. `drop_in_place` over the slice drops each
+        // exactly once (and drops the rest if one panics), then `_free`
+        // deallocates as this scope returns or unwinds.
         unsafe {
             let dp = data_ptr(self.inner);
             core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(dp, self.initialized));
-            dealloc(
-                self.inner.as_ptr().cast(),
-                alloc_layout::<Inner<A, T>, T>(self.capacity),
-            );
         }
     }
 }
@@ -1108,7 +1176,8 @@ pub struct IntoIter<T, A: Arity> {
     /// One past the dense rank of the next back element.
     back: usize,
     /// Original element count — the allocation size, needed so `Drop`
-    /// deallocates with the same layout `alloc_block` used.
+    /// deallocates (via [`FreeOnDrop`]) with the same layout
+    /// `alloc_uninit`/`alloc_block` allocated it with.
     count: usize,
 }
 
@@ -1161,30 +1230,12 @@ impl<T, A: Arity> core::iter::FusedIterator for IntoIter<T, A> {}
 
 impl<T, A: Arity> Drop for IntoIter<T, A> {
     fn drop(&mut self) {
-        // Free the block no matter what — armed before `drop_in_place` so it
-        // runs even if an element destructor unwinds through the slice drop
-        // glue (which drops the remaining elements but would skip a bare
-        // `dealloc`). Declared before any statement, mirroring
-        // `PackedArray::drop` (clippy::items_after_statements otherwise).
-        struct FreeOnDrop<A: Arity, T> {
-            ptr: NonNull<Inner<A, T>>,
-            count: usize,
-        }
-        impl<A: Arity, T> Drop for FreeOnDrop<A, T> {
-            fn drop(&mut self) {
-                // SAFETY: block from `alloc_block::<A, T>(_, self.count)`; sole
-                // deallocation, matching layout.
-                unsafe {
-                    dealloc(
-                        self.ptr.as_ptr().cast(),
-                        alloc_layout::<Inner<A, T>, T>(self.count),
-                    );
-                };
-            }
-        }
         let Some(ptr) = self.ptr else { return };
         // SAFETY: `ptr` is a live block owned by this iterator.
         let dp = unsafe { data_ptr(ptr) };
+        // Create the guard before `drop_in_place` so the block is freed even if
+        // an element destructor unwinds through the slice drop glue. `count` is
+        // the allocation size, not the remaining length.
         let _free = FreeOnDrop::<A, T> {
             ptr,
             count: self.count,
@@ -1238,36 +1289,18 @@ impl<T, A: Arity> IntoIterator for PackedArray<T, A> {
 
 impl<T, A: Arity> Drop for PackedArray<T, A> {
     fn drop(&mut self) {
-        // Free the block no matter what — armed before `drop_in_place` so it
-        // runs even if an element destructor unwinds through the slice
-        // drop glue (which still drops the remaining elements, but
-        // would skip a bare `dealloc`).
-        struct FreeOnDrop<A: Arity, T> {
-            ptr: NonNull<Inner<A, T>>,
-            count: usize,
-        }
-        impl<A: Arity, T> Drop for FreeOnDrop<A, T> {
-            fn drop(&mut self) {
-                // SAFETY: `ptr` came from `alloc(alloc_layout::<Inner<A, T>,
-                // T>(count))`; this is the sole deallocation of the block.
-                unsafe {
-                    dealloc(
-                        self.ptr.as_ptr().cast(),
-                        alloc_layout::<Inner<A, T>, T>(self.count),
-                    );
-                };
-            }
-        }
         let Some(ptr) = self.0 else { return };
         // SAFETY: `ptr` is valid per the invariant; the bitmap is initialised.
         let count = unsafe { ptr.as_ref().bitmap.count_ones() as usize };
         // SAFETY: `ptr` valid; `data_ptr` is the base of `count` initialised
         // `T`.
         let dp = unsafe { data_ptr(ptr) };
+        // Create the guard before `drop_in_place` so the block is freed even if
+        // an element destructor unwinds through the slice drop glue.
         let _free = FreeOnDrop::<A, T> { ptr, count };
         // SAFETY: `dp..dp+count` are initialised; `drop_in_place` over the
-        // slice drops each exactly once, then `_free` deallocs as this
-        // scope unwinds/returns.
+        // slice drops each exactly once, then `_free` deallocates as this
+        // scope returns or unwinds.
         unsafe { core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(dp, count)) };
     }
 }
@@ -1559,6 +1592,20 @@ mod tests {
         assert_eq!(counter.load(Ordering::SeqCst), 2);
     }
 
+    /// Counts its drops in a shared counter and panics when it is the
+    /// `boom_at`-th (0-based) drop to run.
+    struct Bomb {
+        drops: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        boom_at: usize,
+    }
+
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            let n = self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(n != self.boom_at, "boom");
+        }
+    }
+
     #[test]
     fn drop_panic_drops_rest_and_frees() {
         use std::panic;
@@ -1569,17 +1616,6 @@ mod tests {
         // The 2nd element to drop panics; all four must still be dropped and
         // the block freed (Miri's leak checker flags the block
         // otherwise).
-        struct Bomb {
-            drops: Arc<AtomicUsize>,
-            boom_at: usize,
-        }
-        impl Drop for Bomb {
-            fn drop(&mut self) {
-                let n = self.drops.fetch_add(1, Ordering::SeqCst);
-                assert!(n != self.boom_at, "boom");
-            }
-        }
-
         let drops = Arc::new(AtomicUsize::new(0));
         let mut src = FixedArray::<Option<Bomb>, Arity16>::new();
         for s in 0..4u8 {
@@ -1593,6 +1629,47 @@ mod tests {
         assert!(r.is_err());
         // All four destructors ran despite the panic on the second.
         assert_eq!(drops.load(Ordering::SeqCst), 4);
+    }
+
+    /// A `FillGuard` whose element `Drop` panics must still free the block.
+    /// The drop count is checked natively, but the block leak itself is
+    /// visible only to Miri's leak checker, which fails the test if the guard
+    /// skips the deallocation.
+    #[test]
+    fn fill_guard_frees_block_when_element_drop_panics() {
+        use std::panic;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let bitmap = <Arity16 as Arity>::Bitmap::ZERO
+            .with_bit(U4::new_masked(0))
+            .with_bit(U4::new_masked(1))
+            .with_bit(U4::new_masked(2));
+        // SAFETY: `count == bitmap.count_ones() == 3 > 0`; all three slots are
+        // initialised below before the guard reads them.
+        let inner = unsafe { alloc_block::<Arity16, Bomb>(bitmap, 3) };
+        // SAFETY: `inner` was just allocated by `alloc_block` with header set.
+        let dp = unsafe { data_ptr(inner) };
+        for i in 0..3 {
+            // SAFETY: `i < 3`; slot `i` is an uninitialised slot of the block.
+            unsafe {
+                dp.add(i).write(Bomb {
+                    drops: drops.clone(),
+                    boom_at: 1,
+                });
+            };
+        }
+        let guard = FillGuard {
+            inner,
+            initialized: 3,
+            capacity: 3,
+        };
+        let r = panic::catch_unwind(panic::AssertUnwindSafe(|| drop(guard)));
+        assert!(r.is_err());
+        // All three destructors ran despite the panic on the second.
+        assert_eq!(drops.load(Ordering::SeqCst), 3);
     }
 
     #[test]
