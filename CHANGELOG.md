@@ -407,6 +407,7 @@ to power-of-two arities 8–256.
 - Per-arity cargo features; optional `serde` (logical form) and a
   `serde_with::Compact` adapter; an `ethnum` backing passthrough; `std`.
 
+[arity-tries 0.1.0-alpha.1]: https://github.com/demosdemon/arity-arrays/releases/tag/arity-tries-v0.1.0-alpha.1
 [arity-arrays 0.2.0]: https://github.com/demosdemon/arity-arrays/releases/tag/arity-arrays-v0.2.0
 [arity-bitmap 0.2.0]: https://github.com/demosdemon/arity-arrays/releases/tag/arity-bitmap-v0.2.0
 [arity-arrays 0.2.0-alpha.2]: https://github.com/demosdemon/arity-arrays/releases/tag/arity-arrays-v0.2.0-alpha.2
