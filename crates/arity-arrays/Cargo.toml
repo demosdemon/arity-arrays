@@ -47,14 +47,6 @@ serde_json = "1"
 serde_with = { version = "3.21", features = ["macros"] }
 
 [[bench]]
-name = "throughput"
-harness = false
-
-[[bench]]
-name = "trie"
-harness = false
-
-[[bench]]
 name = "spike_wide_narrow"
 harness = false
 
