@@ -53,3 +53,15 @@ harness = false
 [[bench]]
 name = "trie"
 harness = false
+
+[[bench]]
+name = "spike_wide_narrow"
+harness = false
+
+[[bench]]
+name = "spike_wide_wide"
+harness = false
+
+[[bench]]
+name = "spike_wide_wide96"
+harness = false
